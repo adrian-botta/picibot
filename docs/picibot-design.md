@@ -278,29 +278,38 @@ Tape a feather wand, crinkly ribbon, or dangling string to the back of the robot
 
 ## Phase 4: Software
 
-### Step 17: Use Claude Code on your Mac
+### Step 17: Use Claude Code on the Raspberry Pi
 
-This is where Claude Code becomes really useful. On your Mac:
+This is where Claude Code becomes really useful. I run it **directly on the Pi**, so the
+scripts are written and edited right where they'll run — no copying back and forth from a Mac.
+
+Get into the Pi (either SSH in from your Mac, or use the Pi's own terminal):
 
 ```bash
-# Install Claude Code if you haven't
-npm install -g @anthropic-ai/claude-code
+# From your Mac, SSH into the Pi
+ssh adrianbotta@192.168.1.42
+```
 
-# Start Claude Code
+Claude Code is installed on the Pi as a global npm package (it needs Node.js + npm, which
+come from the Raspberry Pi OS repositories):
+
+```bash
+# On the Pi: install Node.js + npm if you don't have them
+sudo apt install -y nodejs npm
+
+# Install Claude Code (this build used @anthropic-ai/claude-code 2.x on Node v22)
+sudo npm install -g @anthropic-ai/claude-code
+
+# Start Claude Code inside the project
+cd ~/Documents/picibot
 claude
 ```
 
-You can have Claude Code help you write, debug, and iterate on the Python scripts. You'll write the code on your Mac and then copy it to the Pi, or edit it directly on the Pi over SSH.
+Now you can have Claude Code write, debug, and iterate on the Python scripts in place. Since
+everything lives on the Pi, there's no Mac↔Pi sync step.
 
-To edit files directly on the Pi from your Mac, you can use VS Code's Remote SSH extension, or just `scp` files back and forth:
-
-```bash
-# Copy a file to the Pi
-scp picibot.py pi@192.168.1.42:~/Documents/picibot/
-
-# Copy a file back to your Mac
-scp pi@192.168.1.42:~/Documents/picibot/picibot.py ./
-```
+If you ever do want to move a file between the Pi and your Mac, `scp` still works (same as the
+camera-photo example back in Step 6), e.g. `scp adrianbotta@192.168.1.42:~/Documents/picibot/picibot.py ./`.
 
 ### Step 18: The motor control module
 
@@ -618,6 +627,8 @@ python test_motors.py
 If a motor spins the wrong direction, swap the two wires for that motor on the motor driver.
 
 ### Step 22: Test the ultrasonic sensor
+
+Create `test_sensor.py`:
 
 ```python
 from sensor import get_distance_cm
