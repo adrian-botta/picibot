@@ -28,7 +28,7 @@ The RasTech kit may come with an OS pre-loaded. If so, you can skip this step. I
 5. Click "Choose OS" → select **Raspberry Pi OS (64-bit)** (the top recommendation)
 6. Click "Choose Storage" → select your SD card
 7. Click "Next" — it will ask if you want to customize settings. **Click "Edit Settings"**:
-   - Set a hostname (e.g., `catbot`)
+   - Set a hostname (e.g., `picibot`)
    - Set a username and password (e.g., `pi` / your password)
    - Configure your WiFi network name and password
    - Set your locale and timezone
@@ -77,9 +77,8 @@ sudo apt update && sudo apt upgrade -y
 # Install Python tools
 sudo apt install -y python3-pip python3-venv python3-picamera2 python3-opencv python3-gpiozero
 
-# Create a project directory
-mkdir ~/catbot
-cd ~/catbot
+# Enter the project directory (the picibot repo is already cloned here)
+cd ~/Documents/picibot
 
 # Create a virtual environment
 python3 -m venv --system-site-packages venv
@@ -99,13 +98,12 @@ Then test it:
 
 ```bash
 # Take a test photo
+cd ~/Documents/picibot
 rpicam-still -o test.jpg
-
-# Copy it to your Mac to view it (run this on your Mac, not the Pi)
-scp pi@192.168.1.42:~/test.jpg ~/Desktop/
 ```
 
-Open `test.jpg` on your Mac. If you see an image, your camera is working. If the image is blurry, gently turn the M12 lens on the Arducam to adjust the focus. For a cat toy robot, focus it so that objects 1-3 feet away are sharp.
+Open `test.jpg` directly on the Pi's desktop (or copy it off with `scp` if you're working
+headless). If you see an image, your camera is working. If the image is blurry, gently turn the M12 lens on the Arducam to adjust the focus. For a cat toy robot, focus it so that objects 1-3 feet away are sharp.
 
 ### Step 7: Set your API key
 
@@ -120,7 +118,7 @@ source ~/.bashrc
 Create a quick test script:
 
 ```bash
-cd ~/catbot
+cd ~/Documents/picibot
 source venv/bin/activate
 ```
 
@@ -298,15 +296,15 @@ To edit files directly on the Pi from your Mac, you can use VS Code's Remote SSH
 
 ```bash
 # Copy a file to the Pi
-scp catbot.py pi@192.168.1.42:~/catbot/
+scp picibot.py pi@192.168.1.42:~/Documents/picibot/
 
 # Copy a file back to your Mac
-scp pi@192.168.1.42:~/catbot/catbot.py ./
+scp pi@192.168.1.42:~/Documents/picibot/picibot.py ./
 ```
 
 ### Step 18: The motor control module
 
-Create `motors.py` on the Pi at `~/catbot/motors.py`:
+Create `motors.py` on the Pi at `~/Documents/picibot/motors.py`:
 
 ```python
 from gpiozero import Motor, PWMOutputDevice
@@ -413,11 +411,11 @@ def is_obstacle_close(threshold_cm=15):
     return get_distance_cm() < threshold_cm
 ```
 
-### Step 20: The main brain — catbot.py
+### Step 20: The main brain — picibot.py
 
 This is the core loop. It captures a frame, sends it to the vision API, parses the response, and drives the motors.
 
-Create `catbot.py`:
+Create `picibot.py`:
 
 ```python
 import base64
@@ -540,7 +538,7 @@ def execute_action(action_dict):
 # ── Main loop ───────────────────────────────────────────
 def main():
     print("╔══════════════════════════════════╗")
-    print("║   CatBot starting — Ctrl+C to   ║")
+    print("║   PiciBot starting — Ctrl+C to  ║")
     print("║   stop at any time               ║")
     print("╚══════════════════════════════════╝")
     print()
@@ -569,7 +567,7 @@ def main():
             time.sleep(0.5)
 
     except KeyboardInterrupt:
-        print("\n🛑 Stopping CatBot...")
+        print("\n🛑 Stopping PiciBot...")
         stop()
         camera.stop()
 
@@ -612,7 +610,7 @@ stop()
 Put the robot on the floor (or prop it up so the wheels spin freely) and run:
 
 ```bash
-cd ~/catbot
+cd ~/Documents/picibot
 source venv/bin/activate
 python test_motors.py
 ```
@@ -636,7 +634,7 @@ Put your hand in front of the sensor and verify the numbers change.
 
 ## Phase 5: Run it
 
-### Step 23: Launch the catbot
+### Step 23: Launch the picibot
 
 1. Make sure the 18650 batteries are in the chassis battery holder
 2. Connect the power bank to the Pi via USB-C
@@ -645,9 +643,9 @@ Put your hand in front of the sensor and verify the numbers change.
 5. Run:
 
 ```bash
-cd ~/catbot
+cd ~/Documents/picibot
 source venv/bin/activate
-python catbot.py
+python picibot.py
 ```
 
 6. Place the robot on the floor and introduce your cat
@@ -660,23 +658,23 @@ Once everything works, you can set the script to run automatically when the Pi b
 
 ```bash
 # Create a systemd service
-sudo nano /etc/systemd/system/catbot.service
+sudo nano /etc/systemd/system/picibot.service
 ```
 
 Paste this:
 
 ```
 [Unit]
-Description=CatBot AI Cat Toy
+Description=PiciBot AI Cat Toy
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/catbot
+User=adrianbotta
+WorkingDirectory=/home/adrianbotta/Documents/picibot
 Environment=OPENAI_API_KEY=sk-your-key-here
-ExecStart=/home/pi/catbot/venv/bin/python catbot.py
+ExecStart=/home/adrianbotta/Documents/picibot/venv/bin/python picibot.py
 Restart=on-failure
 RestartSec=5
 
@@ -687,16 +685,16 @@ WantedBy=multi-user.target
 Then enable it:
 
 ```bash
-sudo systemctl enable catbot.service
+sudo systemctl enable picibot.service
 
 # Start it now without rebooting
-sudo systemctl start catbot.service
+sudo systemctl start picibot.service
 
 # Check if it's running
-sudo systemctl status catbot.service
+sudo systemctl status picibot.service
 
 # View live logs
-journalctl -u catbot.service -f
+journalctl -u picibot.service -f
 ```
 
 Now the robot starts automatically whenever it powers on.
@@ -731,7 +729,7 @@ Now the robot starts automatically whenever it powers on.
 - The model name may have changed — check OpenAI's current model list
 
 **Robot crashes into walls:**
-- Lower `OBSTACLE_THRESHOLD_CM` in catbot.py (try 20 or 25)
+- Lower `OBSTACLE_THRESHOLD_CM` in picibot.py (try 20 or 25)
 - Make sure the ultrasonic sensor is pointed straight ahead and not angled
 
 **Cat ignores robot:**
