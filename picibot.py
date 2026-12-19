@@ -9,19 +9,32 @@ from sensor import is_obstacle_close
 
 # ── Config ──────────────────────────────────────────────
 MODEL = "gpt-4.1-mini"
-DECISION_INTERVAL = 3       # seconds between AI decisions
+DECISION_INTERVAL = 3       # minimum seconds between AI decisions
 OBSTACLE_THRESHOLD_CM = 15  # emergency stop distance
 
-SYSTEM_PROMPT = """You are the brain of a small wheeled robot cat toy on the floor.
-You see what the robot's front-facing wide-angle camera sees.
+# What the vision model gets to see:
+#   "depth" — a depth map made on the Pi, plus the local cat detector's findings as text.
+#             The camera photo never leaves the robot.
+#   "photo" — the camera photo itself (the original behaviour).
+VISION_INPUT = "depth"
 
-Your ONLY job: keep the cat entertained by moving unpredictably.
+DEPTH_BACKEND = "onnx"                                # "onnx" or "torch"
+DEPTH_MODEL = "models/depth_anything_v2_small.onnx"   # torch: a Hugging Face id, e.g.
+                                                      # "depth-anything/Depth-Anything-V2-Small-hf"
+DEPTH_INPUT_WIDTH = 308     # model input width in px (multiple of 14). 518 = full quality, slower
+DEPTH_IMAGE_WIDTH = 320     # width of the depth image sent to the vision model
+
+CAT_DETECTOR_MODEL = "models/yolox_nano.onnx"
+CAT_SCORE_THRESHOLD = 0.35  # raise if it sees cats that aren't there, lower if it misses them
+CAMERA_HFOV_DEG = 102       # Camera Module 3 Wide, horizontal. Approximate until calibrated
+
+ACTION_RULES = """Your ONLY job: keep the cat entertained by moving unpredictably.
 
 Rules:
-- If you see a cat CLOSE (filling much of the frame): FLEE erratically — zigzag or spin then dart away.
-- If you see a cat at MEDIUM distance: do something enticing — pause briefly, wiggle, then bolt.
-- If you see a cat FAR away: move toward it slowly to get its attention.
-- If you see NO cat: wander randomly to attract attention.
+- If the cat is CLOSE: FLEE erratically — zigzag or spin then dart away.
+- If the cat is at MEDIUM distance: do something enticing — pause briefly, wiggle, then bolt.
+- If the cat is FAR away: move toward it slowly to get its attention.
+- If there is NO cat: wander randomly to attract attention.
 - Vary your behavior! Don't repeat the same move twice in a row.
 - Be unpredictable — cats lose interest in predictable movement.
 
@@ -33,16 +46,27 @@ Respond with ONLY a JSON object, no other text:
   "reasoning": "brief 5-word max explanation"
 }"""
 
-# ── Camera setup ────────────────────────────────────────
-camera = Picamera2()
-config = camera.create_still_configuration(main={"size": (640, 480)})
-camera.configure(config)
-camera.start()
-time.sleep(1)  # let camera warm up
+PHOTO_PROMPT = """You are the brain of a small wheeled robot cat toy on the floor.
+You see what the robot's front-facing wide-angle camera sees.
+A cat filling much of the frame is CLOSE; clearly visible but smaller is MEDIUM; small in the distance is FAR.
 
-client = OpenAI()
+""" + ACTION_RULES
 
-# ── Action dispatcher ───────────────────────────────────
+DEPTH_PROMPT = """You are the brain of a small wheeled robot cat toy on the floor.
+You get a DEPTH MAP from the robot's front-facing wide-angle camera, not a photo:
+brighter = closer, darker = farther away. It shows shapes and distances only, no colours or
+textures, and the brightness scale is relative to each image.
+Use it to see open floor (where you can drive) and walls, furniture and other obstacles.
+
+An on-board cat detector looked at the real camera image and tells you, as text, whether it saw
+a cat, its direction (degrees left or right of straight ahead), how much of the view it fills and
+how near it is (nearness: 1 = nearest thing in view, 0 = farthest). Trust the detector about the
+cat rather than guessing from shapes in the depth map. It can miss a cat that is partly hidden.
+Roughly: fills over 25% of the view = CLOSE, 5–25% = MEDIUM, under 5% = FAR.
+Prefer turning toward open floor over driving at nearby obstacles.
+
+""" + ACTION_RULES
+
 ACTIONS = {
     "forward": forward,
     "backward": backward,
@@ -52,26 +76,87 @@ ACTIONS = {
     "zigzag": zigzag,
 }
 
+# Moves that drive toward what's in front, so the front distance sensor can cut them short
+GUARDED_ACTIONS = {"forward", "zigzag"}
 
-def capture_frame_b64():
-    """Capture a camera frame and return as base64 JPEG"""
-    frame = camera.capture_array()
+PAUSE = {"action": "pause", "speed": "slow", "duration": 1.0}
+
+camera = None
+client = None
+depth_estimator = None
+cat_detector = None
+
+
+def setup():
+    global camera, client, depth_estimator, cat_detector
+    camera = Picamera2()
+    config = camera.create_still_configuration(main={"size": (640, 480)})
+    camera.configure(config)
+    camera.start()
+    time.sleep(1)  # let camera warm up
+
+    client = OpenAI()
+
+    if VISION_INPUT == "depth":
+        from depth import DepthEstimator
+        from cat_detector import CatDetector
+        print("Loading depth model and cat detector...")
+        depth_estimator = DepthEstimator(DEPTH_BACKEND, DEPTH_MODEL, input_width=DEPTH_INPUT_WIDTH)
+        cat_detector = CatDetector(CAT_DETECTOR_MODEL, score_threshold=CAT_SCORE_THRESHOLD)
+
+
+def obstacle_ahead():
+    return is_obstacle_close(OBSTACLE_THRESHOLD_CM)
+
+
+def capture_rgb():
+    """Capture a camera frame as an RGB array"""
+    return camera.capture_array()
+
+
+def photo_to_b64(frame):
+    """Encode a camera frame as base64 JPEG"""
     frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
     _, jpeg = cv2.imencode('.jpg', frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 40])
     return base64.b64encode(jpeg).decode('utf-8')
 
 
-def ask_ai(image_b64):
-    """Send frame to vision API, return parsed action dict"""
+def perceive(frame):
+    """Turn a camera frame into what the vision model sees: (prompt, image_b64, text).
+
+    In depth mode the photo itself is dropped here; only the depth image and a
+    line of text about the cat go on.
+    """
+    if VISION_INPUT == "photo":
+        return PHOTO_PROMPT, photo_to_b64(frame), "What should I do next?"
+
+    from depth import normalize, depth_to_jpeg_b64
+    from cat_detector import describe_cat
+
+    t0 = time.monotonic()
+    depth = depth_estimator.predict(frame)
+    t1 = time.monotonic()
+    cats = cat_detector.detect(frame)
+    t2 = time.monotonic()
+    h, w = frame.shape[:2]
+    cat_text = describe_cat(cats, w, h, CAMERA_HFOV_DEG, depth01=normalize(depth))
+    print(f"  ⏱  depth {t1 - t0:.2f}s, cat detector {t2 - t1:.2f}s")
+    print(f"  🐈 {cat_text}")
+    image = depth_to_jpeg_b64(depth, width=DEPTH_IMAGE_WIDTH)
+    return DEPTH_PROMPT, image, f"{cat_text}\nWhat should I do next?"
+
+
+def ask_ai(prompt, image_b64, text):
+    """Send an image to the vision API, return parsed action dict"""
     try:
         response = client.chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": prompt},
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": "What should I do next?"},
+                        {"type": "text", "text": text},
                         {
                             "type": "image_url",
                             "image_url": {
@@ -95,24 +180,35 @@ def ask_ai(image_b64):
 
     except Exception as e:
         print(f"AI error: {e}")
-        return {"action": "spin", "speed": "slow", "duration": 1.0, "reasoning": "API error fallback"}
+        return dict(PAUSE, reasoning="API error fallback")
 
 
 def execute_action(action_dict):
-    """Execute a movement action from the AI's response"""
+    """Execute a movement action from the AI's response.
+
+    Anything we don't understand becomes a pause, never a move.
+    """
     action_name = action_dict.get("action", "pause")
     speed = 1.0 if action_dict.get("speed") == "fast" else 0.5
-    duration = min(max(float(action_dict.get("duration", 1.0)), 0.3), 3.0)
+    try:
+        duration = min(max(float(action_dict.get("duration", 1.0)), 0.3), 3.0)
+    except (TypeError, ValueError):
+        duration = 1.0
 
-    if action_name == "pause":
+    action_fn = ACTIONS.get(action_name)
+    if action_fn is None:
+        if action_name != "pause":
+            print(f"  ❓ Unknown action {action_name!r}, pausing instead")
         print(f"  ⏸  Pausing for {duration:.1f}s")
         stop()
         time.sleep(duration)
         return
 
-    action_fn = ACTIONS.get(action_name, forward)
+    guard = obstacle_ahead if action_name in GUARDED_ACTIONS else None
     print(f"  🚗 {action_name} (speed={speed}, duration={duration:.1f}s)")
-    action_fn(speed=speed, duration=duration)
+    completed = action_fn(speed=speed, duration=duration, guard=guard)
+    if completed is False:
+        print("  ⚠️  Obstacle ahead, move cut short")
 
 
 # ── Main loop ───────────────────────────────────────────
@@ -123,33 +219,41 @@ def main():
     print("╚══════════════════════════════════╝")
     print()
 
+    setup()
+    last_decision = 0.0
+
     try:
         while True:
-            # Safety check: stop if obstacle is too close
-            if is_obstacle_close(OBSTACLE_THRESHOLD_CM):
+            # Safety check: back away if an obstacle is too close (or the sensor failed)
+            if obstacle_ahead():
                 print("⚠️  Obstacle detected! Backing up...")
                 backward(speed=0.5, duration=0.5)
                 turn_left(speed=0.8, duration=0.5)
                 continue
 
+            # Don't decide more often than DECISION_INTERVAL
+            wait = DECISION_INTERVAL - (time.monotonic() - last_decision)
+            if wait > 0:
+                time.sleep(wait)
+            last_decision = time.monotonic()
+
             # Capture and think
             print("📷 Capturing frame...")
-            image_b64 = capture_frame_b64()
+            prompt, image_b64, text = perceive(capture_rgb())
 
             print("🧠 Asking AI...")
-            action = ask_ai(image_b64)
-            print(f"  💬 {action.get('reasoning', '?')}")
+            t = time.monotonic()
+            action = ask_ai(prompt, image_b64, text)
+            print(f"  💬 {action.get('reasoning', '?')} ({time.monotonic() - t:.1f}s)")
 
-            # Execute the action (this blocks for the duration)
+            # Execute the action (blocks for the duration, or until an obstacle cuts it short)
             execute_action(action)
-
-            # Small pause before next decision
-            time.sleep(0.5)
 
     except KeyboardInterrupt:
         print("\n🛑 Stopping PiciBot...")
         stop()
-        camera.stop()
+        if camera is not None:
+            camera.stop()
 
 
 if __name__ == "__main__":

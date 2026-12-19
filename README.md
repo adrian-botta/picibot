@@ -3,16 +3,22 @@
 An AI-powered cat toy: a small wheeled robot that watches the world through a camera,
 asks a vision model what to do, and drives around unpredictably to keep a cat entertained.
 
-It runs on a Raspberry Pi 5. Every few seconds it captures a frame, sends it to a vision
-model, and the model replies with a movement (dart away, spin, zigzag, creep closer…) based
-on whether it sees a cat — and how close. An ultrasonic sensor stops it from driving into walls.
+It runs on a Raspberry Pi 5. Every few seconds it captures a frame, turns it into a depth map
+and looks for the cat on the Pi itself, then sends only the depth map and the cat's position to
+a vision model. The model replies with a movement (dart away, spin, zigzag, creep closer…) based
+on whether there's a cat — and how close. An ultrasonic sensor stops it from driving into walls.
+The camera photo never leaves the robot (unless you set `VISION_INPUT = "photo"`).
 
 ## How it works
 
 ```
                 ┌─────────────────────── Raspberry Pi 5 ───────────────────────┐
-   camera ─────▶│ capture frame ──▶ OpenAI vision (gpt-4.1-mini) ──▶ JSON action │
-   (Arducam)    │        ▲                                              │        │
+   camera ─────▶│ capture frame ─┬▶ depth map (Depth Anything V2) ─┐            │
+   (Arducam)    │                └▶ cat detector (YOLOX-Nano) ─────┤            │
+                │      only depth image + cat text leave the Pi ◀──┘            │
+                │                          │                                    │
+                │          OpenAI vision (gpt-4.1-mini) ──▶ JSON action         │
+                │        ▲                                              │        │
                 │        │                                              ▼        │
   HC-SR04 ─────▶│  obstacle check ──────────────────────────────▶  drive motors │
   (distance)    └───────────────────────────────────────────────────────┬───────┘
@@ -21,10 +27,14 @@ on whether it sees a cat — and how close. An ultrasonic sensor stops it from d
 ```
 
 1. **See** — grab a camera frame (`picamera2` + OpenCV).
-2. **Think** — send the frame to the vision model with a prompt to behave like a skittish
-   cat toy; get back a JSON action (`forward`, `spin`, `zigzag`, `pause`, …).
-3. **Act** — translate that into GPIO motor commands.
-4. **Stay safe** — an ultrasonic sensor triggers a back-up-and-turn if something's too close.
+2. **Look locally** — on the Pi, make a depth map (Depth Anything V2 Small) and find the cat
+   (YOLOX-Nano). The cat becomes one line of text: direction, size in view, nearness.
+3. **Think** — send the depth image and that line to the vision model with a prompt to behave
+   like a skittish cat toy; get back a JSON action (`forward`, `spin`, `zigzag`, `pause`, …).
+4. **Act** — translate that into GPIO motor commands. Anything unexpected becomes a pause.
+5. **Stay safe** — the ultrasonic sensor is checked every 50 ms while driving forward and cuts
+   the move short; between moves it triggers a back-up-and-turn. A failed reading counts as
+   an obstacle. None of this waits on the cloud.
 
 ## Hardware
 
@@ -43,6 +53,12 @@ Full parts list, wiring, and GPIO pinout are in [`docs/picibot-design.md`](docs/
 | `picibot.py` | Main loop: see → think → act |
 | `motors.py` | Motor control (forward, turn, spin, zigzag, stop) |
 | `sensor.py` | HC-SR04 distance + obstacle helpers |
+| `depth.py` | Depth Anything V2 on the Pi (onnxruntime or torch) + depth image for the model |
+| `cat_detector.py` | YOLOX-Nano cat detector + the text line sent to the model |
+| `local_planner.py` | v2 Layer 3 arc planner (tested, not wired in until Layer 4 exists) |
+| `tools/try_vision.py` | One frame through the pipeline: timings, `depth.jpg`, the model's answer |
+| `tools/export_depth_onnx.py` | Export the depth model to ONNX (run once on a laptop) |
+| `tests/` | Automated tests (no hardware needed): `pytest` |
 | `test_vision.py` | Camera → vision API smoke test |
 | `test_motors.py` | Drive each motor movement in turn |
 | `test_sensor.py` | Print live distance readings |
@@ -56,18 +72,65 @@ Runs on the Pi. See the design doc for the complete walkthrough.
 cd ~/Documents/picibot
 python3 -m venv --system-site-packages venv   # uses system picamera2 / gpiozero
 source venv/bin/activate
-pip install openai
+pip install openai onnxruntime
 export OPENAI_API_KEY="sk-..."                 # the vision model key
 ```
+
+### Model files
+
+Both go in `models/` (git-ignored).
+
+**Cat detector** — YOLOX-Nano from the official YOLOX release (Apache-2.0, 3.6 MB):
+
+```bash
+mkdir -p models
+curl -L -o models/yolox_nano.onnx \
+  https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+sha256sum models/yolox_nano.onnx   # c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d
+```
+
+**Depth model** — Depth Anything V2 Small (Apache-2.0; Base/Large are non-commercial).
+Export it to ONNX once on a laptop and copy it over:
+
+```bash
+pip install torch transformers onnx
+python tools/export_depth_onnx.py      # -> models/depth_anything_v2_small.onnx
+scp models/depth_anything_v2_small.onnx pi@picibot.local:~/Documents/picibot/models/
+```
+
+Or skip ONNX: `pip install torch transformers` on the Pi and set `DEPTH_BACKEND = "torch"`,
+`DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"` in `picibot.py`.
+
+### Tuning (top of `picibot.py`)
+
+| Setting | What it does |
+|---------|--------------|
+| `VISION_INPUT` | `"depth"` (default) or `"photo"` (old behaviour, sends the photo) |
+| `DEPTH_INPUT_WIDTH` | Depth model input width. 308 default; 518 = best quality, about 3× slower |
+| `CAT_SCORE_THRESHOLD` | Raise if it sees cats that aren't there, lower if it misses yours |
+| `DECISION_INTERVAL` | Minimum seconds between decisions |
 
 ## Running
 
 ```bash
 source venv/bin/activate
 python test_vision.py     # confirm camera + API work
+python tools/try_vision.py --no-ai   # depth + cat detector timings on the Pi, saves depth.jpg
+python tools/try_vision.py --also-photo  # compare the model's answer on depth vs the photo
 python test_motors.py     # confirm wiring (chassis required)
 python picibot.py         # the real thing — Ctrl+C to stop
 ```
 
-> **Status:** software is written and the camera→vision pipeline is tested. Motor and sensor
-> code is ready but untested pending the chassis build.
+> **Status:** the camera→vision pipeline is tested on the Pi with photos. The depth and cat
+> detector stage and the motor and sensor code are written and covered by automated tests, but
+> haven't run on the Pi yet (the depth model was only timed with stand-in weights).
+
+## Tests
+
+```bash
+pip install pytest numpy opencv-python-headless onnx onnxruntime
+pytest
+```
+
+They stub out the Pi libraries, so they run anywhere. The `test_*.py` scripts in the repo root
+are hardware smoke tests and are not collected.
