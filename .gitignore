@@ -7,3 +7,9 @@ __pycache__/
 
 # Test artifacts
 test.jpg
+
+# Model files (downloaded or exported, see README)
+models/
+
+# tools/try_vision.py output
+depth.jpg

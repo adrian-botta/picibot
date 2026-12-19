@@ -169,3 +169,11 @@ If the robot is jerky, it's almost always layers 3 or 4 — fix those first.
 The v1 code (`picibot.py`) implements only a flat LLM → motor pipeline. It's a valid starting point for integration testing once the chassis is wired, but the motion will be choppy (3-second decision cycle, blocking calls, no heading hold).
 
 The v2 architecture above is the target. Start with Layer 4 (PID firmware), then Layer 2 (tracker), then Layer 3 (arc planner), then drop the LLM into Layer 1.
+
+## Progress
+
+- **Privacy-preserving perception (added to v1):** the Pi makes a Depth Anything V2 depth map and runs a YOLOX-Nano cat detector; only the depth image and a line of text about the cat go to the LLM (`depth.py`, `cat_detector.py`). The depth map is relative, not metric, so it isn't used for stopping.
+- **Layer 2 (partial):** `cat_detector.py` finds the cat and turns its pixel column into a bearing with a pinhole approximation (`bearing_deg`). Still to do: fisheye calibration, per-frame tracking, IMU timestamp correction.
+- **Layer 3:** `local_planner.py` scores candidate arcs against blocked sectors and schedules speed by turn angle and front distance. Tested, not wired in, because its output needs Layer 4. Turning the depth map into blocked sectors needs real frames from the robot to tune (or a metric depth model such as Depth-Anything-V2-Metric-Indoor-Small).
+- **Layer 4:** not started. The parts list has no microcontroller yet; pick ESP32 or Pico first.
+- **v1 safety:** forward and zigzag moves are now cut short within 50 ms by the front sensor, a failed sensor reading counts as an obstacle, and unknown or failed LLM answers pause instead of moving.
