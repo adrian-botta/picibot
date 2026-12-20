@@ -106,7 +106,7 @@ Or skip ONNX: `pip install torch transformers` on the Pi and set `DEPTH_BACKEND 
 | Setting | What it does |
 |---------|--------------|
 | `VISION_INPUT` | `"depth"` (default) or `"photo"` (old behaviour, sends the photo) |
-| `DEPTH_INPUT_WIDTH` | Depth model input width. 308 default; 518 = best quality, about 3× slower |
+| `DEPTH_INPUT_WIDTH` | Depth model input width. 308 default; 518 = best quality, about 4× slower |
 | `CAT_SCORE_THRESHOLD` | Raise if it sees cats that aren't there, lower if it misses yours |
 | `DECISION_INTERVAL` | Minimum seconds between decisions |
 
@@ -121,9 +121,9 @@ python test_motors.py     # confirm wiring (chassis required)
 python picibot.py         # the real thing — Ctrl+C to stop
 ```
 
-> **Status:** the camera→vision pipeline is tested on the Pi with photos. The depth and cat
-> detector stage and the motor and sensor code are written and covered by automated tests, but
-> haven't run on the Pi yet (the depth model was only timed with stand-in weights).
+> **Status:** the camera→vision pipeline is tested on the Pi with photos. The depth model runs on
+> the Pi 5 at about 0.33 s per frame (onnxruntime, 308 wide). The cat detector and the motor and
+> sensor code are written and covered by automated tests, but haven't run on the Pi yet.
 
 ## Tests
 

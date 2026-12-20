@@ -13,3 +13,17 @@ models/
 
 # tools/try_vision.py output
 depth.jpg
+
+# Private settings (API keys)
+.env
+.env.*
+
+# Never commit camera images or model weights, wherever they are saved
+*.jpg
+*.jpeg
+*.png
+*.npy
+*.onnx
+*.pt
+*.pth
+*.safetensors
