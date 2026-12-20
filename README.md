@@ -57,7 +57,7 @@ Full parts list, wiring, and GPIO pinout are in [`docs/picibot-design.md`](docs/
 | `cat_detector.py` | YOLOX-Nano cat detector + the text line sent to the model |
 | `local_planner.py` | v2 Layer 3 arc planner (tested, not wired in until Layer 4 exists) |
 | `tools/try_vision.py` | One frame through the pipeline: timings, `depth.jpg`, the model's answer |
-| `tools/export_depth_onnx.py` | Export the depth model to ONNX (run once on a laptop) |
+| `tools/export_depth_onnx.py` | Export the depth model to ONNX (run once, on the Pi or a laptop) |
 | `tests/` | Automated tests (no hardware needed): `pytest` |
 | `test_vision.py` | Camera → vision API smoke test |
 | `test_motors.py` | Drive each motor movement in turn |
@@ -90,13 +90,18 @@ sha256sum models/yolox_nano.onnx   # c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb
 ```
 
 **Depth model** — Depth Anything V2 Small (Apache-2.0; Base/Large are non-commercial).
-Export it to ONNX once on a laptop and copy it over:
+Export it to ONNX once (about 100 MB). On the Pi, use a separate venv so torch stays out of the
+robot's one, and the CPU-only torch build:
 
 ```bash
-pip install torch transformers onnx
-python tools/export_depth_onnx.py      # -> models/depth_anything_v2_small.onnx
-scp models/depth_anything_v2_small.onnx pi@picibot.local:~/Documents/picibot/models/
+python3 -m venv ~/depth-export-venv
+~/depth-export-venv/bin/pip install onnx transformers
+~/depth-export-venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+~/depth-export-venv/bin/python tools/export_depth_onnx.py   # -> models/depth_anything_v2_small.onnx
 ```
+
+Or export on a laptop (`pip install torch transformers onnx`, same script) and `scp` the file
+into the Pi's `~/Documents/picibot/models/`.
 
 Or skip ONNX: `pip install torch transformers` on the Pi and set `DEPTH_BACKEND = "torch"`,
 `DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"` in `picibot.py`.
@@ -109,6 +114,12 @@ Or skip ONNX: `pip install torch transformers` on the Pi and set `DEPTH_BACKEND 
 | `DEPTH_INPUT_WIDTH` | Depth model input width. 308 default; 518 = best quality, about 4× slower |
 | `CAT_SCORE_THRESHOLD` | Raise if it sees cats that aren't there, lower if it misses yours |
 | `DECISION_INTERVAL` | Minimum seconds between decisions |
+
+### Cooling
+
+Fit a fan or active cooler. Without one, depth at the default settings (one frame every 3 s)
+reached 84.8°C in five minutes, which is where the Pi starts slowing itself down. Check with
+`vcgencmd measure_temp`; `vcgencmd get_throttled` prints `0x0` if it has never throttled since boot.
 
 ## Running
 
