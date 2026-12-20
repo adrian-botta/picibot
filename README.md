@@ -112,6 +112,7 @@ Or skip ONNX: `pip install torch transformers` on the Pi and set `DEPTH_BACKEND 
 |---------|--------------|
 | `VISION_INPUT` | `"depth"` (default) or `"photo"` (old behaviour, sends the photo) |
 | `DEPTH_INPUT_WIDTH` | Depth model input width. 308 default; 518 = best quality, about 4× slower |
+| `DEPTH_GAMMA` | Brightness curve of the depth image. 0.5 default shows more far-away detail; 1 = linear (near things stand out more) |
 | `CAT_SCORE_THRESHOLD` | Raise if it sees cats that aren't there, lower if it misses yours |
 | `DECISION_INTERVAL` | Minimum seconds between decisions |
 
