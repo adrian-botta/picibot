@@ -23,6 +23,7 @@ DEPTH_MODEL = "models/depth_anything_v2_small.onnx"   # torch: a Hugging Face id
                                                       # "depth-anything/Depth-Anything-V2-Small-hf"
 DEPTH_INPUT_WIDTH = 308     # model input width in px (multiple of 14). 518 = full quality, slower
 DEPTH_IMAGE_WIDTH = 320     # width of the depth image sent to the vision model
+DEPTH_GAMMA = 0.5           # <1 shows more detail far away in that image; 1 = linear
 
 CAT_DETECTOR_MODEL = "models/yolox_nano.onnx"
 CAT_SCORE_THRESHOLD = 0.35  # raise if it sees cats that aren't there, lower if it misses them
@@ -142,7 +143,7 @@ def perceive(frame):
     cat_text = describe_cat(cats, w, h, CAMERA_HFOV_DEG, depth01=normalize(depth))
     print(f"  ⏱  depth {t1 - t0:.2f}s, cat detector {t2 - t1:.2f}s")
     print(f"  🐈 {cat_text}")
-    image = depth_to_jpeg_b64(depth, width=DEPTH_IMAGE_WIDTH)
+    image = depth_to_jpeg_b64(depth, width=DEPTH_IMAGE_WIDTH, gamma=DEPTH_GAMMA)
     return DEPTH_PROMPT, image, f"{cat_text}\nWhat should I do next?"
 
 

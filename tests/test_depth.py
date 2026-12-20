@@ -25,6 +25,13 @@ def test_normalize_near_is_one():
     assert not depth.normalize(np.ones((4, 4))).any()
 
 
+def test_normalize_gamma_lifts_far_keeps_ends():
+    d = np.arange(101, dtype=np.float32)
+    lin, g = depth.normalize(d, 0, 100), depth.normalize(d, 0, 100, gamma=0.5)
+    assert (g[0], g[-1]) == (0.0, 1.0)
+    assert g[25] > lin[25]
+
+
 def test_depth_jpeg_size():
     b64 = depth.depth_to_jpeg_b64(np.random.rand(480, 640).astype(np.float32), width=320)
     img = cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8), cv2.IMREAD_UNCHANGED)

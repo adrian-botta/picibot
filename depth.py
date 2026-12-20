@@ -83,21 +83,25 @@ class DepthEstimator:
         return cv2.resize(depth, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
 
 
-def normalize(depth, low_pct=2, high_pct=98):
-    """Relative depth -> 0..1 (1 = nearest), clipping outliers. The scale is per frame."""
+def normalize(depth, low_pct=2, high_pct=98, gamma=1.0):
+    """Relative depth -> 0..1 (1 = nearest), clipping outliers. The scale is per frame.
+
+    The model's output is inverse depth, so far things are squashed together near 0.
+    gamma < 1 spreads them out (0 and 1 stay put)."""
     lo, hi = np.percentile(depth, [low_pct, high_pct])
     if hi - lo < 1e-6:
         return np.zeros_like(depth, dtype=np.float32)
-    return np.clip((depth - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
+    return (np.clip((depth - lo) / (hi - lo), 0.0, 1.0) ** gamma).astype(np.float32)
 
 
-def depth_to_jpeg_b64(depth, width=320, quality=60, colormap=None):
+def depth_to_jpeg_b64(depth, width=320, quality=60, colormap=None, gamma=1.0):
     """Render a depth map as a base64 JPEG for the vision model.
 
     Grayscale by default, near = bright, far = dark. Pass an OpenCV colormap
     (e.g. cv2.COLORMAP_INFERNO) to try colour instead; keep the prompt in sync.
+    gamma < 1 shows more detail in the distance (see normalize).
     """
-    img = (normalize(depth) * 255).astype(np.uint8)
+    img = (normalize(depth, gamma=gamma) * 255).astype(np.uint8)
     h = round(width * img.shape[0] / img.shape[1])
     img = cv2.resize(img, (width, h), interpolation=cv2.INTER_AREA)
     if colormap is not None:
