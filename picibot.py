@@ -1,9 +1,11 @@
 import base64
 import json
+import os
 import time
 import cv2
 from picamera2 import Picamera2
 from openai import OpenAI
+import motors
 from motors import forward, backward, turn_left, turn_right, spin, zigzag, stop
 from sensor import is_obstacle_close
 
@@ -27,7 +29,13 @@ DEPTH_GAMMA = 0.5           # <1 shows more detail far away in that image; 1 = l
 
 CAT_DETECTOR_MODEL = "models/yolox_nano.onnx"
 CAT_SCORE_THRESHOLD = 0.35  # raise if it sees cats that aren't there, lower if it misses them
-CAMERA_HFOV_DEG = 102       # Camera Module 3 Wide, horizontal. Approximate until calibrated
+CAMERA_HFOV_DEG = 66        # Camera Module 3 (standard lens), horizontal. Wide would be 102
+
+# When no cat is in view, look for her on the Pi (search.py) instead of asking the AI.
+# False = the old behaviour: the AI is told to wander randomly.
+SEARCH = True
+LOST_AFTER_S = 20           # no cat seen for this long while playing -> back to searching
+ROOMS_DIR = "rooms"         # taught rooms and the sightings log (tools/teach_rooms.py). Optional
 
 ACTION_RULES = """Your ONLY job: keep the cat entertained by moving unpredictably.
 
@@ -86,10 +94,11 @@ camera = None
 client = None
 depth_estimator = None
 cat_detector = None
+searcher = None
 
 
 def setup():
-    global camera, client, depth_estimator, cat_detector
+    global camera, client, depth_estimator, cat_detector, searcher
     camera = Picamera2()
     config = camera.create_still_configuration(main={"size": (640, 480)})
     camera.configure(config)
@@ -98,12 +107,23 @@ def setup():
 
     client = OpenAI()
 
-    if VISION_INPUT == "depth":
+    if VISION_INPUT == "depth" or SEARCH:
         from depth import DepthEstimator
         from cat_detector import CatDetector
         print("Loading depth model and cat detector...")
         depth_estimator = DepthEstimator(DEPTH_BACKEND, DEPTH_MODEL, input_width=DEPTH_INPUT_WIDTH)
         cat_detector = CatDetector(CAT_DETECTOR_MODEL, score_threshold=CAT_SCORE_THRESHOLD)
+
+    if SEARCH:
+        from search import Searcher
+        from rooms import RoomModel, Habits
+        rooms = RoomModel.load(ROOMS_DIR)
+        habits = None
+        if rooms is not None:
+            print(f"Rooms taught: {', '.join(rooms.names)}")
+            habits = Habits(rooms.names, os.path.join(ROOMS_DIR, "sightings.csv"))
+        searcher = Searcher(capture_rgb, cat_detector.detect, depth01, obstacle_ahead, motors,
+                            CAMERA_HFOV_DEG, rooms, habits)
 
 
 def obstacle_ahead():
@@ -115,6 +135,12 @@ def capture_rgb():
     return camera.capture_array()
 
 
+def depth01(frame):
+    """Normalised depth map of a frame, 1 = nearest (for the search)"""
+    from depth import normalize
+    return normalize(depth_estimator.predict(frame))
+
+
 def photo_to_b64(frame):
     """Encode a camera frame as base64 JPEG"""
     frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
@@ -122,11 +148,11 @@ def photo_to_b64(frame):
     return base64.b64encode(jpeg).decode('utf-8')
 
 
-def perceive(frame):
+def perceive(frame, cats=None):
     """Turn a camera frame into what the vision model sees: (prompt, image_b64, text).
 
     In depth mode the photo itself is dropped here; only the depth image and a
-    line of text about the cat go on.
+    line of text about the cat go on. Pass `cats` if the cat detector already ran on this frame.
     """
     if VISION_INPUT == "photo":
         return PHOTO_PROMPT, photo_to_b64(frame), "What should I do next?"
@@ -137,11 +163,13 @@ def perceive(frame):
     t0 = time.monotonic()
     depth = depth_estimator.predict(frame)
     t1 = time.monotonic()
-    cats = cat_detector.detect(frame)
-    t2 = time.monotonic()
+    timings = f"  ⏱  depth {t1 - t0:.2f}s"
+    if cats is None:
+        cats = cat_detector.detect(frame)
+        timings += f", cat detector {time.monotonic() - t1:.2f}s"
     h, w = frame.shape[:2]
     cat_text = describe_cat(cats, w, h, CAMERA_HFOV_DEG, depth01=normalize(depth))
-    print(f"  ⏱  depth {t1 - t0:.2f}s, cat detector {t2 - t1:.2f}s")
+    print(timings)
     print(f"  🐈 {cat_text}")
     image = depth_to_jpeg_b64(depth, width=DEPTH_IMAGE_WIDTH, gamma=DEPTH_GAMMA)
     return DEPTH_PROMPT, image, f"{cat_text}\nWhat should I do next?"
@@ -212,6 +240,16 @@ def execute_action(action_dict):
         print("  ⚠️  Obstacle ahead, move cut short")
 
 
+def next_mode(mode, cat_seen, last_cat, now):
+    """Play while the cat is around; back to searching once she's been gone LOST_AFTER_S.
+    Returns (mode, last time the cat was seen)."""
+    if cat_seen:
+        return "play", now
+    if SEARCH and mode == "play" and now - last_cat > LOST_AFTER_S:
+        return "search", last_cat
+    return mode, last_cat
+
+
 # ── Main loop ───────────────────────────────────────────
 def main():
     print("╔══════════════════════════════════╗")
@@ -222,6 +260,8 @@ def main():
 
     setup()
     last_decision = 0.0
+    mode = "search" if SEARCH else "play"
+    last_cat = time.monotonic()
 
     try:
         while True:
@@ -232,6 +272,13 @@ def main():
                 turn_left(speed=0.8, duration=0.5)
                 continue
 
+            if mode == "search":
+                print("🔎 Looking for the cat (on the Pi, no AI)...")
+                searcher.search()
+                mode, last_cat = "play", time.monotonic()
+                print("🎉 Found her, playing!")
+                continue
+
             # Don't decide more often than DECISION_INTERVAL
             wait = DECISION_INTERVAL - (time.monotonic() - last_decision)
             if wait > 0:
@@ -240,7 +287,13 @@ def main():
 
             # Capture and think
             print("📷 Capturing frame...")
-            prompt, image_b64, text = perceive(capture_rgb())
+            frame = capture_rgb()
+            cats = cat_detector.detect(frame) if cat_detector is not None else None
+            mode, last_cat = next_mode(mode, bool(cats), last_cat, time.monotonic())
+            if mode == "search":
+                print("😿 Lost her, searching again")
+                continue
+            prompt, image_b64, text = perceive(frame, cats)
 
             print("🧠 Asking AI...")
             t = time.monotonic()
