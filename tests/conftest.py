@@ -30,15 +30,24 @@ class FakePWM:
 
 
 class FakeDistanceSensor:
-    def __init__(self, echo=None, trigger=None, max_distance=1):
+    def __init__(self, echo=None, trigger=None, max_distance=1, queue_len=9, partial=False):
         self.reading = 1.0
         self.fail = False
+        self.no_echo = False
+        self._last = 0.0
+
+    def _read(self):
+        return None if self.no_echo else self.reading
 
     @property
     def distance(self):
         if self.fail:
             raise RuntimeError("no echo")
-        return self.reading
+        # Like gpiozero: a failed measurement is skipped and the old distance stays
+        value = self._read()
+        if value is not None:
+            self._last = value
+        return self._last
 
 
 gpiozero = types.ModuleType("gpiozero")
