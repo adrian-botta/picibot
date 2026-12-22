@@ -82,6 +82,7 @@ Full parts list, wiring, and GPIO pinout are in [`docs/picibot-design.md`](docs/
 | `rooms.py` | Room recognition from taught photos + where Pici is found when |
 | `motors.py` | Motor control (forward, turn, spin, zigzag, stop) |
 | `sensor.py` | HC-SR04 distance + obstacle helpers |
+| `remote.py`, `web/remote.html` | Drive from your phone over Tailscale, depth view only |
 | `depth.py` | Depth Anything V2 on the Pi (onnxruntime or torch) + depth image for the model |
 | `cat_detector.py` | YOLOX-Nano cat detector + the text line sent to the model |
 | `local_planner.py` | v2 Layer 3 arc planner (tested, not wired in until Layer 4 exists) |
@@ -173,10 +174,97 @@ python picibot.py         # the real thing — Ctrl+C to stop
 > sensor code are written and covered by automated tests, but haven't run on the Pi yet.
 > Neither has the search mode or room recognition: their thresholds are first guesses.
 
+## Phone remote
+
+`remote.py` lets you drive the robot from your phone, from anywhere, with a joystick and a live
+depth view. The camera photo is turned into a coloured depth map on the Pi and dropped right
+there: only the depth image is sent, and nothing is saved. Expect about 2 frames a second.
+
+It's private through [Tailscale](https://tailscale.com), a network that only your own devices
+can join. Nothing on your router is opened to the internet, the server listens only on the Pi
+itself, and `tailscale serve` passes it on over HTTPS to devices signed in to your Tailscale
+account. A website you visit on your phone can't connect to it either (the server checks where
+the connection comes from).
+
+Safety: the wheels stop if the phone goes quiet for half a second (lost signal, page closed,
+screen locked), speed is capped at `MAX_SPEED` (0.6), the 15 cm front sensor blocks forward
+moves (backing up and turning still work), and only one phone can drive at a time. Settings are
+at the top of `remote.py`.
+
+### One-time setup
+
+1. **Tailscale on the Pi.** Install it and sign in (it prints a link to open in a browser):
+
+   ```bash
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up
+   ```
+
+2. **Tailscale on your iPhone.** Install Tailscale from the App Store, sign in with the **same
+   account**, and turn it on.
+
+3. **Keep the Pi signed in.** In the [Tailscale admin console](https://login.tailscale.com/admin/machines),
+   open the Pi's `…` menu and choose **Disable key expiry**. Otherwise it drops off after a few
+   months and you can't reach it while you're out.
+
+4. **Python package** (in the robot's venv):
+
+   ```bash
+   cd ~/Documents/picibot
+   source venv/bin/activate
+   pip install aiohttp
+   ```
+
+5. **Pass the remote on to your tailnet.** This stays on across reboots:
+
+   ```bash
+   sudo tailscale serve --bg 8080
+   ```
+
+   The first time, it may print a link to turn on HTTPS for your tailnet: open it and accept.
+   It prints the address to use, like `https://picibot.tail1234.ts.net`. Use `serve`, never
+   `tailscale funnel`: funnel would put the robot on the public internet.
+
+### Driving
+
+```bash
+cd ~/Documents/picibot
+source venv/bin/activate
+python remote.py              # Ctrl+C to stop. Don't run picibot.py at the same time
+```
+
+On your phone, with Tailscale on, open the address from step 5 in Safari. Hold and drag the
+blue knob to drive; let go or tap **Stop** to stop. "Add to Home Screen" makes it open like an
+app. `python remote.py --no-camera` drives without the depth view (lighter on the battery).
+
+Running the depth model while driving draws a lot of power. If the Pi reports low voltage
+(`vcgencmd get_throttled` not `0x0`), use a 5 V 5 A power bank.
+
+**Optional: start it when the Pi boots,** so it's there when you're away. Create
+`/etc/systemd/system/picibot-remote.service`:
+
+```ini
+[Unit]
+Description=PiciBot phone remote
+After=network-online.target tailscaled.service
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/Documents/picibot
+ExecStart=/home/pi/Documents/picibot/venv/bin/python remote.py
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Change `pi` to your user name, then `sudo systemctl enable --now picibot-remote`. Stop it with
+`sudo systemctl stop picibot-remote` before running `picibot.py`.
+
 ## Tests
 
 ```bash
-pip install pytest numpy opencv-python-headless onnx onnxruntime
+pip install pytest numpy opencv-python-headless onnx onnxruntime aiohttp
 pytest
 ```
 

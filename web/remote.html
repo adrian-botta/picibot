@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>PiciBot remote</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee;
+    font: 16px -apple-system, system-ui, sans-serif; overscroll-behavior: none; }
+  body { display: flex; flex-direction: column; align-items: center; gap: 12px;
+    padding: env(safe-area-inset-top) 12px env(safe-area-inset-bottom); box-sizing: border-box;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #view { width: 100%; max-width: 480px; aspect-ratio: 4 / 3; background: #000; border-radius: 10px;
+    object-fit: contain; margin-top: 12px; }
+  #status { min-height: 1.4em; text-align: center; }
+  #status.warn { color: #ffb347; }
+  #pad { position: relative; width: min(70vw, 280px); aspect-ratio: 1; border-radius: 50%;
+    background: #222; border: 2px solid #444; touch-action: none; margin-top: auto; }
+  #knob { position: absolute; left: 50%; top: 50%; width: 36%; aspect-ratio: 1; border-radius: 50%;
+    background: #5a8dee; transform: translate(-50%, -50%); pointer-events: none; }
+  #stop { width: min(70vw, 280px); padding: 14px; margin-bottom: 16px; border: 0; border-radius: 10px;
+    background: #c0392b; color: #fff; font-size: 18px; font-weight: 600; }
+</style>
+</head>
+<body>
+<img id="view" alt="Depth view">
+<div id="status">Connecting…</div>
+<div id="pad"><div id="knob"></div></div>
+<button id="stop">Stop</button>
+<script>
+// The joystick position is sent 10 times a second. If the robot stops hearing from this page
+// (lost signal, page closed, screen locked) it stops the wheels by itself.
+const view = document.getElementById("view");
+const statusEl = document.getElementById("status");
+const pad = document.getElementById("pad");
+const knob = document.getElementById("knob");
+let ws = null, busy = false, frameUrl = null;
+let stick = { x: 0, y: 0 }, pointer = null;
+
+function setStatus(text, warn) {
+  statusEl.textContent = text;
+  statusEl.className = warn ? "warn" : "";
+}
+
+function connect() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.binaryType = "blob";
+  ws.onopen = () => setStatus("Connected");
+  ws.onmessage = (event) => {
+    if (event.data instanceof Blob) {        // one depth frame, JPEG
+      const url = URL.createObjectURL(event.data);
+      view.src = url;
+      if (frameUrl) URL.revokeObjectURL(frameUrl);
+      frameUrl = url;
+      return;
+    }
+    const msg = JSON.parse(event.data);
+    if (msg.type === "busy") {
+      busy = true;
+      setStatus("Another phone is driving. Close it there, then reload.", true);
+    } else if (msg.type === "status") {
+      const d = msg.distance_cm === null ? "no reading" : `${msg.distance_cm} cm`;
+      if (msg.blocked) setStatus(`Something ahead (${d}). Back up or turn.`, true);
+      else setStatus(`Ahead: ${d}`);
+    }
+  };
+  ws.onclose = () => {
+    if (busy) return;
+    setStatus("Disconnected, reconnecting…", true);
+    setTimeout(connect, 2000);
+  };
+}
+
+function moveKnob() {
+  knob.style.left = `${50 + stick.x * 32}%`;
+  knob.style.top = `${50 - stick.y * 32}%`;
+}
+
+function release() {
+  pointer = null;
+  stick = { x: 0, y: 0 };
+  moveKnob();
+}
+
+function track(event) {
+  const r = pad.getBoundingClientRect();
+  const radius = r.width / 2;
+  let x = (event.clientX - r.left - radius) / radius;
+  let y = -(event.clientY - r.top - radius) / radius;   // up = forward
+  const len = Math.hypot(x, y);
+  if (len > 1) { x /= len; y /= len; }
+  stick = { x, y };
+  moveKnob();
+}
+
+pad.addEventListener("pointerdown", (e) => { pointer = e.pointerId; pad.setPointerCapture(e.pointerId); track(e); });
+pad.addEventListener("pointermove", (e) => { if (e.pointerId === pointer) track(e); });
+pad.addEventListener("pointerup", (e) => { if (e.pointerId === pointer) release(); });
+pad.addEventListener("pointercancel", release);
+document.getElementById("stop").addEventListener("click", release);
+document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
+
+setInterval(() => {
+  if (ws && ws.readyState === WebSocket.OPEN && !document.hidden) {
+    ws.send(JSON.stringify({ x: +stick.x.toFixed(3), y: +stick.y.toFixed(3) }));
+  }
+}, 100);
+
+connect();
+</script>
+</body>
+</html>

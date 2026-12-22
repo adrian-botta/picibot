@@ -94,12 +94,12 @@ def normalize(depth, low_pct=2, high_pct=98, gamma=1.0):
     return (np.clip((depth - lo) / (hi - lo), 0.0, 1.0) ** gamma).astype(np.float32)
 
 
-def depth_to_jpeg_b64(depth, width=320, quality=60, colormap=None, gamma=1.0):
-    """Render a depth map as a base64 JPEG for the vision model.
+def depth_to_jpeg(depth, width=320, quality=60, colormap=None, gamma=1.0):
+    """Render a depth map as JPEG bytes.
 
     Grayscale by default, near = bright, far = dark. Pass an OpenCV colormap
-    (e.g. cv2.COLORMAP_INFERNO) to try colour instead; keep the prompt in sync.
-    gamma < 1 shows more detail in the distance (see normalize).
+    (e.g. cv2.COLORMAP_INFERNO) for colour. gamma < 1 shows more detail in the
+    distance (see normalize).
     """
     img = (normalize(depth, gamma=gamma) * 255).astype(np.uint8)
     h = round(width * img.shape[0] / img.shape[1])
@@ -109,4 +109,10 @@ def depth_to_jpeg_b64(depth, width=320, quality=60, colormap=None, gamma=1.0):
     ok, jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         raise RuntimeError("JPEG encode failed")
-    return base64.b64encode(jpeg).decode("utf-8")
+    return jpeg.tobytes()
+
+
+def depth_to_jpeg_b64(depth, width=320, quality=60, colormap=None, gamma=1.0):
+    """Render a depth map as a base64 JPEG for the vision model (see depth_to_jpeg).
+    If you pass a colormap here, keep the prompt in sync."""
+    return base64.b64encode(depth_to_jpeg(depth, width, quality, colormap, gamma)).decode("utf-8")
