@@ -2,13 +2,13 @@ from gpiozero import Motor, PWMOutputDevice
 import random
 import time
 
-# Left motors (connected in parallel)
-left_motor = Motor(forward=17, backward=27)
-left_speed = PWMOutputDevice(12)
+# Left motors (connected in parallel), on the driver's B side: IN3, IN4, ENB
+left_motor = Motor(forward=22, backward=23)
+left_speed = PWMOutputDevice(13)
 
-# Right motors (connected in parallel)
-right_motor = Motor(forward=22, backward=23)
-right_speed = PWMOutputDevice(13)
+# Right motors (connected in parallel), on the driver's A side: IN1, IN2, ENA
+right_motor = Motor(forward=17, backward=27)
+right_speed = PWMOutputDevice(12)
 
 # How often a guarded move re-checks its guard (seconds)
 GUARD_POLL_S = 0.05
