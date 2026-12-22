@@ -27,3 +27,6 @@ depth.jpg
 *.pt
 *.pth
 *.safetensors
+
+# Taught rooms and the sightings log (photos of your home, see tools/teach_rooms.py)
+rooms/

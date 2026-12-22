@@ -76,3 +76,21 @@ def test_depth_mode_sends_no_photo(monkeypatch):
     img = cv2.imdecode(np.frombuffer(base64.b64decode(image_b64), np.uint8), cv2.IMREAD_UNCHANGED)
     assert img.ndim == 2  # grayscale depth, not the colour photo
     assert img.shape[1] == picibot.DEPTH_IMAGE_WIDTH
+
+
+def test_next_mode_hands_over_and_back(monkeypatch):
+    monkeypatch.setattr(picibot, "SEARCH", True)
+    monkeypatch.setattr(picibot, "LOST_AFTER_S", 20)
+    assert picibot.next_mode("play", True, 0, 50) == ("play", 50)
+    assert picibot.next_mode("play", False, 50, 65) == ("play", 50)     # brief look away
+    assert picibot.next_mode("play", False, 50, 71) == ("search", 50)   # gone: search again
+    assert picibot.next_mode("search", True, 50, 80) == ("play", 80)
+
+
+def test_next_mode_without_search_keeps_playing(monkeypatch):
+    monkeypatch.setattr(picibot, "SEARCH", False)
+    assert picibot.next_mode("play", False, 0, 1000) == ("play", 0)
+
+
+def test_camera_fov_is_the_standard_lens():
+    assert picibot.CAMERA_HFOV_DEG == 66

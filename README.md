@@ -9,6 +9,11 @@ a vision model. The model replies with a movement (dart away, spin, zigzag, cree
 on whether there's a cat — and how close. An ultrasonic sensor stops it from driving into walls.
 The camera photo never leaves the robot (unless you set `VISION_INPUT = "photo"`).
 
+When the cat isn't around, it goes looking for her on the Pi alone, with no cloud call: it
+drives toward open space, and every 20 to 30 seconds it stops, turns a full circle looking for
+her, jiggles to make noise, and waits for her to come over. Once it sees her, the play rules
+above take over; if she's gone for 20 seconds, it starts searching again.
+
 ## How it works
 
 ```
@@ -36,10 +41,32 @@ The camera photo never leaves the robot (unless you set `VISION_INPUT = "photo"`
    the move short; between moves it triggers a back-up-and-turn. A failed reading counts as
    an obstacle. None of this waits on the cloud.
 
+## Finding the cat
+
+`search.py` runs whenever no cat is in view (`SEARCH = True` in `picibot.py`). There's no map:
+the robot has no wheel encoders or gyro, so it can't keep track of where it is. Instead:
+
+1. **Explore:** every second it looks, turns toward the most open slice of the depth map (often
+   a hallway or a doorway) and drives a little. The front sensor still stops it at obstacles.
+2. **Stop and scan:** after 20 to 30 seconds it turns a full circle in about 7 steps, running the
+   cat detector in each direction.
+3. **Jiggle and wait:** it wiggles in place for 10 seconds, then sits and watches for 20.
+
+Turns are timed, not measured, so check `TURN_DEG_PER_S` in `search.py` on your floor (the `t`
+key in `tools/teach_rooms.py`). If it's off, scans won't quite cover a full circle.
+
+**Optional: teach it your rooms.** Run `python tools/teach_rooms.py` over SSH, name a room, drive
+to a spot with `w a s d`, press `o` to take a circle of photos, and repeat for each room. The
+photos stay on the Pi in `rooms/` (git-ignored). After that, each stop guesses which room it's
+in from how it looks, every sighting is logged with the time and room in
+`rooms/sightings.csv`, and it stays up to twice as long in rooms where Pici is usually found at
+that time of day and half as long in rooms it checked in the last 15 minutes. It can't drive to
+a chosen room, only spend its time better where it ends up. Delete a room's folder to forget it.
+
 ## Hardware
 
 - Raspberry Pi 5 (8GB)
-- Arducam Camera Module 3 Wide (120°)
+- Camera Module 3 (standard lens, 66° across; `CAMERA_HFOV_DEG` in `picibot.py`)
 - OSOYOO FlexiRover 4WD chassis + motor driver (L298N-style)
 - HC-SR04 ultrasonic distance sensor
 - 2× 18650 batteries (motors) + USB-C power bank (Pi)
@@ -50,12 +77,15 @@ Full parts list, wiring, and GPIO pinout are in [`docs/picibot-design.md`](docs/
 
 | File | Purpose |
 |------|---------|
-| `picibot.py` | Main loop: see → think → act |
+| `picibot.py` | Main loop: search until the cat is found, then see → think → act |
+| `search.py` | Search mode on the Pi: head for open space, scan, jiggle, wait |
+| `rooms.py` | Room recognition from taught photos + where Pici is found when |
 | `motors.py` | Motor control (forward, turn, spin, zigzag, stop) |
 | `sensor.py` | HC-SR04 distance + obstacle helpers |
 | `depth.py` | Depth Anything V2 on the Pi (onnxruntime or torch) + depth image for the model |
 | `cat_detector.py` | YOLOX-Nano cat detector + the text line sent to the model |
 | `local_planner.py` | v2 Layer 3 arc planner (tested, not wired in until Layer 4 exists) |
+| `tools/teach_rooms.py` | Drive by keyboard over SSH, take room photos, check turn timing |
 | `tools/try_vision.py` | One frame through the pipeline: timings, `depth.jpg`, the model's answer |
 | `tools/export_depth_onnx.py` | Export the depth model to ONNX (run once, on the Pi or a laptop) |
 | `tests/` | Automated tests (no hardware needed): `pytest` |
@@ -115,6 +145,10 @@ Or skip ONNX: `pip install torch transformers` on the Pi and set `DEPTH_BACKEND 
 | `DEPTH_GAMMA` | Brightness curve of the depth image. 0.5 default shows more far-away detail; 1 = linear (near things stand out more) |
 | `CAT_SCORE_THRESHOLD` | Raise if it sees cats that aren't there, lower if it misses yours |
 | `DECISION_INTERVAL` | Minimum seconds between decisions |
+| `SEARCH` | `True` (default): look for the cat on the Pi when she's not in view. `False`: the old random wander via the AI |
+| `LOST_AFTER_S` | Seconds without seeing her while playing before it searches again |
+
+Search timings (`LEG_S`, `JIGGLE_S`, `WAIT_S`, `TURN_DEG_PER_S`, …) are at the top of `search.py`.
 
 ### Cooling
 
@@ -130,12 +164,14 @@ python test_vision.py     # confirm camera + API work
 python tools/try_vision.py --no-ai   # depth + cat detector timings on the Pi, saves depth.jpg
 python tools/try_vision.py --also-photo  # compare the model's answer on depth vs the photo
 python test_motors.py     # confirm wiring (chassis required)
+python tools/teach_rooms.py  # optional: drive around, check turns (t), teach rooms (o)
 python picibot.py         # the real thing — Ctrl+C to stop
 ```
 
 > **Status:** the camera→vision pipeline is tested on the Pi with photos. The depth model runs on
 > the Pi 5 at about 0.33 s per frame (onnxruntime, 308 wide). The cat detector and the motor and
 > sensor code are written and covered by automated tests, but haven't run on the Pi yet.
+> Neither has the search mode or room recognition: their thresholds are first guesses.
 
 ## Tests
 
