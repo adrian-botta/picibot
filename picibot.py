@@ -3,6 +3,7 @@ import json
 import os
 import time
 import cv2
+from libcamera import Transform
 from picamera2 import Picamera2
 from openai import OpenAI
 import motors
@@ -100,7 +101,8 @@ searcher = None
 def setup():
     global camera, client, depth_estimator, cat_detector, searcher
     camera = Picamera2()
-    config = camera.create_still_configuration(main={"size": (640, 480)})
+    config = camera.create_still_configuration(
+        main={"size": (640, 480)}, transform=Transform(hflip=1, vflip=1))  # camera is mounted upside down
     camera.configure(config)
     camera.start()
     time.sleep(1)  # let camera warm up

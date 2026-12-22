@@ -60,6 +60,10 @@ picamera2 = types.ModuleType("picamera2")
 picamera2.Picamera2 = object
 sys.modules.setdefault("picamera2", picamera2)
 
+libcamera = types.ModuleType("libcamera")
+libcamera.Transform = object
+sys.modules.setdefault("libcamera", libcamera)
+
 openai = types.ModuleType("openai")
 openai.OpenAI = object
 sys.modules.setdefault("openai", openai)

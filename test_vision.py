@@ -1,11 +1,13 @@
 import base64
+from libcamera import Transform
 from picamera2 import Picamera2
 from openai import OpenAI
 import cv2
 
 client = OpenAI()
 camera = Picamera2()
-config = camera.create_still_configuration(main={"size": (640, 480)})
+config = camera.create_still_configuration(
+    main={"size": (640, 480)}, transform=Transform(hflip=1, vflip=1))  # camera is mounted upside down
 camera.configure(config)
 camera.start()
 

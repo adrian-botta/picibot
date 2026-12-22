@@ -23,6 +23,7 @@ import termios
 import time
 import tty
 
+from libcamera import Transform
 from picamera2 import Picamera2
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -60,7 +61,8 @@ def ask_room():
 
 def main():
     camera = Picamera2()
-    camera.configure(camera.create_still_configuration(main={"size": (640, 480)}))
+    camera.configure(camera.create_still_configuration(
+        main={"size": (640, 480)}, transform=Transform(hflip=1, vflip=1)))  # camera is mounted upside down
     camera.start()
     time.sleep(1)
     room = ask_room()
