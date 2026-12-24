@@ -98,6 +98,23 @@ def zigzag(speed=1.0, duration=2.0, guard=None):
     return True
 
 
+def _run_side(motor, pwm, value):
+    pwm.value = min(abs(value), 1.0)
+    if value > 0:
+        motor.forward()
+    elif value < 0:
+        motor.backward()
+    else:
+        motor.stop()
+
+
+def drive(left, right):
+    """Run each side on its own: -1.0 (full back) to 1.0 (full forward), 0 = stop that side.
+    Keeps going until the next call (used by the phone remote, remote.py)."""
+    _run_side(left_motor, left_speed, left)
+    _run_side(right_motor, right_speed, right)
+
+
 def stop():
     left_motor.stop()
     right_motor.stop()

@@ -53,3 +53,14 @@ def test_spin_goes_both_ways(monkeypatch):
         motors.spin(speed=1.0, duration=0.01)
         directions.add(motors.left_motor.log[-2])  # last motion before stop
     assert directions == {"forward", "backward"}
+
+
+def test_drive_runs_each_side_on_its_own():
+    motors.drive(0.5, -0.3)
+    assert motors.left_motor.state == "forward"
+    assert motors.right_motor.state == "backward"
+    assert motors.left_speed.value == 0.5
+    assert round(motors.right_speed.value, 2) == 0.3
+    motors.drive(0.0, 0.0)
+    assert motors.left_motor.state == "stopped"
+    assert motors.right_motor.state == "stopped"
