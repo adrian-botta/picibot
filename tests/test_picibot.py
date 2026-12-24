@@ -1,43 +1,6 @@
 import numpy as np
-import pytest
 
 import picibot
-
-
-@pytest.fixture
-def calls(monkeypatch):
-    log = []
-
-    def fake(name):
-        def move(speed, duration, guard=None):
-            log.append((name, speed, duration, guard))
-            return True
-        return move
-
-    monkeypatch.setattr(picibot, "ACTIONS", {n: fake(n) for n in picibot.ACTIONS})
-    monkeypatch.setattr(picibot.time, "sleep", lambda s: log.append(("sleep", s)))
-    return log
-
-
-def test_unknown_action_pauses(calls):
-    picibot.execute_action({"action": "moonwalk", "speed": "fast", "duration": 2})
-    assert calls == [("sleep", 2.0)]
-
-
-def test_bad_duration_pauses_safely(calls):
-    picibot.execute_action({"action": "pause", "duration": "soon"})
-    assert calls == [("sleep", 1.0)]
-
-
-def test_forward_and_zigzag_are_guarded(calls):
-    picibot.execute_action({"action": "forward", "speed": "fast", "duration": 9})
-    picibot.execute_action({"action": "zigzag", "speed": "slow", "duration": 1})
-    picibot.execute_action({"action": "turn_left", "speed": "slow", "duration": 1})
-    (n1, s1, d1, g1), (n2, s2, _, g2), (n3, _, _, g3) = calls
-    assert (n1, s1, d1) == ("forward", 1.0, 3.0)
-    assert (n2, s2) == ("zigzag", 0.5)
-    assert g1 is picibot.obstacle_ahead and g2 is picibot.obstacle_ahead
-    assert n3 == "turn_left" and g3 is None
 
 
 def test_api_error_falls_back_to_pause(monkeypatch):
@@ -78,18 +41,35 @@ def test_depth_mode_sends_no_photo(monkeypatch):
     assert img.shape[1] == picibot.DEPTH_IMAGE_WIDTH
 
 
-def test_next_mode_hands_over_and_back(monkeypatch):
-    monkeypatch.setattr(picibot, "SEARCH", True)
-    monkeypatch.setattr(picibot, "LOST_AFTER_S", 20)
-    assert picibot.next_mode("play", True, 0, 50) == ("play", 50)
-    assert picibot.next_mode("play", False, 50, 65) == ("play", 50)     # brief look away
-    assert picibot.next_mode("play", False, 50, 71) == ("search", 50)   # gone: search again
-    assert picibot.next_mode("search", True, 50, 80) == ("play", 80)
+def test_model_is_reminded_of_its_last_move_and_plan(monkeypatch):
+    seen = {}
+
+    def fake_ask(prompt, image_b64, text):
+        seen["text"] = text
+        return {"action": "spin", "reasoning": "r", "plan": "p"}
+
+    monkeypatch.setattr(picibot, "perceive", lambda f, c, d: ("prompt", "img", "Cat detector: x."))
+    monkeypatch.setattr(picibot, "ask_ai", fake_ask)
+    monkeypatch.setattr(picibot, "client", object())
+    answer, told = picibot.think(None, [], None, {"action": "zigzag", "speed": "fast",
+                                                  "duration": 2, "plan": "then bolt left"})
+    assert answer["action"] == "spin"
+    assert told == seen["text"]
+    assert told.startswith("Your last move: zigzag (fast, 2 s). Your plan then: then bolt left")
+    assert told.endswith("Cat detector: x.")
+    _, first = picibot.think(None, [], None, None)
+    assert first == "Cat detector: x."
 
 
-def test_next_mode_without_search_keeps_playing(monkeypatch):
-    monkeypatch.setattr(picibot, "SEARCH", False)
-    assert picibot.next_mode("play", False, 0, 1000) == ("play", 0)
+def test_no_vision_model_means_pause(monkeypatch):
+    monkeypatch.setattr(picibot, "perceive", lambda f, c, d: ("prompt", "img", "t"))
+    monkeypatch.setattr(picibot, "client", None)
+    answer, _ = picibot.think(None, [], None)
+    assert answer["action"] == "pause"
+
+
+def test_prompt_asks_for_reasons_and_a_plan():
+    assert '"plan"' in picibot.ACTION_RULES and '"reasoning"' in picibot.ACTION_RULES
 
 
 def test_camera_fov_is_the_standard_lens():

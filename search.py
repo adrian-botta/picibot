@@ -54,25 +54,33 @@ def bearing_deg(u, frame_w, hfov_deg):
     return math.degrees(math.atan2(u - frame_w / 2, fx))
 
 
-def open_bearing(depth01, hfov_deg, n_sectors=N_SECTORS):
-    """Heading (degrees, + = right) of the most open part of the view.
+def sector_clutter(depth01, hfov_deg, n_sectors=N_SECTORS):
+    """The way ahead in slices, left to right: [(heading in degrees, clutter 0..1), ...].
 
-    depth01: normalised depth, 1 = nearest (depth.normalize). The scale is relative to each
-    frame, so this finds the most open direction in view, not whether it's open enough to
-    drive: the front distance sensor still decides that. A slice's clutter is the 90th
+    depth01: normalised depth, 1 = nearest (depth.normalize). A slice's clutter is the 90th
     percentile nearness of its pixels, so a chair leg in it counts even if most of it is clear.
     """
     h, w = depth01.shape
     band = depth01[int(h * BAND[0]):int(h * BAND[1])]
     edges = np.linspace(0, w, n_sectors + 1).astype(int)
-    best = None
-    for i in range(n_sectors):
-        clutter = float(np.percentile(band[:, edges[i]:edges[i + 1]], 90))
-        bearing = bearing_deg((edges[i] + edges[i + 1]) / 2, w, hfov_deg)
-        cost = clutter + CENTER_BIAS * abs(bearing) / (hfov_deg / 2)
-        if best is None or cost < best[0]:
-            best = (cost, bearing)
-    return best[1]
+    return [(bearing_deg((edges[i] + edges[i + 1]) / 2, w, hfov_deg),
+             float(np.percentile(band[:, edges[i]:edges[i + 1]], 90)))
+            for i in range(n_sectors)]
+
+
+def open_bearing(depth01, hfov_deg, n_sectors=N_SECTORS):
+    """Heading (degrees, + = right) of the most open part of the view.
+
+    The depth scale is relative to each frame, so this finds the most open direction in view,
+    not whether it's open enough to drive: the front distance sensor still decides that.
+    """
+    sectors = sector_clutter(depth01, hfov_deg, n_sectors)
+    return min(sectors, key=lambda s: s[1] + CENTER_BIAS * abs(s[0]) / (hfov_deg / 2))[0]
+
+
+def side(deg):
+    """12.3 -> '12° right', -40 -> '40° left'"""
+    return f"{abs(deg):.0f}° {'right' if deg > 0 else 'left'}"
 
 
 def turn_by(motors, deg):
@@ -98,11 +106,13 @@ class Searcher:
     obstacle_ahead()     -> True if the front distance sensor says stop (or failed)
     motors               -> the motors module (forward, backward, turn_left, turn_right, stop)
     rooms, habits        -> rooms.RoomModel and rooms.Habits, or None if no rooms were taught
+    report(event)        -> optional: told what it's doing and why, as a dict (the phone
+                            remote shows these; see autopilot.Thoughts)
     """
 
     def __init__(self, capture, find_cats, depth01, obstacle_ahead, motors, hfov_deg,
                  rooms=None, habits=None, sleep=time.sleep, clock=time.monotonic,
-                 now=datetime.now):
+                 now=datetime.now, report=None):
         self.capture = capture
         self.find_cats = find_cats
         self.depth01 = depth01
@@ -114,7 +124,14 @@ class Searcher:
         self.sleep = sleep
         self.clock = clock
         self.now = now
+        self.report = report or (lambda event: None)
         self.room = None  # room guessed at the last stop
+
+    def _phase(self, step, plan=None, log=True):
+        self.report({"kind": "phase", "mode": "search", "text": step, "plan": plan, "log": log})
+
+    def _decide(self, text, log=False):
+        self.report({"kind": "decision", "by": "pi", "text": text, "log": log})
 
     def search(self):
         """Search until the cat detector sees her. Returns (frame, detections)."""
@@ -133,6 +150,7 @@ class Searcher:
         if self.rooms is not None:
             room = self.rooms.guess(frames or [frame]) or room
         print(f"  🐈 Cat spotted{' in the ' + room if room else ''}!")
+        self._decide(f"Cat spotted{' in the ' + room if room else ''}! Stopping to play", log=True)
         if self.habits is not None:
             self.habits.saw_cat(room, self.now())
         return frame, cats
@@ -141,17 +159,27 @@ class Searcher:
         """Head for open space for LEG_S seconds, watching for the cat at every step."""
         print("  🔎 Exploring...")
         self.room = None
-        end = self.clock() + random.uniform(*LEG_S)
+        leg = random.uniform(*LEG_S)
+        self._phase("Exploring", f"Head for open floor for {leg:.0f} s, then stop, look all "
+                                 "around, jiggle and wait")
+        end = self.clock() + leg
         while self.clock() < end:
             frame, cats = self._look()
             if cats:
                 return self._found(frame, cats)
             if self.obstacle_ahead():
                 print("  ⚠️  Obstacle ahead, backing up")
+                turn = random.choice((-90, 90))
+                self.report({"kind": "safety", "text": "Something ahead (or no distance reading): "
+                             f"backing up, then turning {side(turn)}"})
                 self.motors.backward(speed=0.5, duration=0.5)
-                turn_by(self.motors, random.choice((-90, 90)))
+                turn_by(self.motors, turn)
                 continue
-            turn_by(self.motors, open_bearing(self.depth01(frame), self.hfov_deg))
+            heading = open_bearing(self.depth01(frame), self.hfov_deg)
+            self._decide(("Straight ahead" if abs(heading) < MIN_TURN_DEG else
+                          f"Turn {side(heading)}") + f" toward the most open floor, "
+                         f"then drive {STEP_S:g} s")
+            turn_by(self.motors, heading)
             self.motors.forward(speed=DRIVE_SPEED, duration=STEP_S, guard=self.obstacle_ahead)
         self.motors.stop()
         return None
@@ -170,13 +198,24 @@ class Searcher:
             self.habits.checked(self.room, self.now())
         print(f"  📍 Stop{' in the ' + self.room if self.room else ''}: "
               f"jiggle {JIGGLE_S * factor:.0f}s, wait {WAIT_S * factor:.0f}s")
+        why = ""
+        if factor > 1:
+            why = " (longer: she's often here at this time)"
+        elif factor < 1:
+            why = " (shorter: checked recently, or she's rarely here now)"
+        self._phase(f"Searching here{' in the ' + self.room if self.room else ''}",
+                    f"Jiggle {JIGGLE_S * factor:.0f} s to make some noise, then sit still and "
+                    f"watch for {WAIT_S * factor:.0f} s{why}")
         return self.jiggle(JIGGLE_S * factor) or self.wait(WAIT_S * factor)
 
     def scan(self, frames):
         """Turn a full circle in steps, looking for the cat at each. Frames go into `frames`."""
         n = scan_steps(self.hfov_deg)
         direction = random.choice((-1, 1))
+        self._phase("Looking all around", f"{n} looks in a full circle, turning "
+                                          f"{'right' if direction > 0 else 'left'}")
         for i in range(n):
+            self._phase(f"Looking all around, {i + 1} of {n}", log=False)
             if i:
                 turn_by(self.motors, direction * 360 / n)
                 self.sleep(SETTLE_S)
@@ -188,6 +227,7 @@ class Searcher:
 
     def jiggle(self, seconds):
         """Wiggle left and right in place (no driving forward), looking between wiggles."""
+        self._phase("Jiggling to make some noise", log=False)
         end = self.clock() + seconds
         while self.clock() < end:
             self.motors.turn_left(speed=TURN_SPEED, duration=WIGGLE_S)
@@ -200,6 +240,7 @@ class Searcher:
 
     def wait(self, seconds):
         """Sit still and watch."""
+        self._phase("Sitting still, watching for her", log=False)
         end = self.clock() + seconds
         while self.clock() < end:
             frame, cats = self._look()

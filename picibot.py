@@ -7,11 +7,12 @@ from libcamera import Transform
 from picamera2 import Picamera2
 from openai import OpenAI
 import motors
-from motors import forward, backward, turn_left, turn_right, spin, zigzag, stop
+from motors import stop
 from sensor import is_obstacle_close
 
 # ── Config ──────────────────────────────────────────────
 MODEL = "gpt-4.1-mini"
+AI_TIMEOUT_S = 10           # give up on a vision model answer after this long (then pause)
 DECISION_INTERVAL = 3       # minimum seconds between AI decisions
 OBSTACLE_THRESHOLD_CM = 15  # emergency stop distance
 
@@ -53,7 +54,8 @@ Respond with ONLY a JSON object, no other text:
   "action": "forward" | "backward" | "turn_left" | "turn_right" | "spin" | "zigzag" | "pause",
   "speed": "slow" | "fast",
   "duration": 0.5 to 3.0,
-  "reasoning": "brief 5-word max explanation"
+  "reasoning": "what you see and why this move, one short sentence",
+  "plan": "what you'll try over the next few moves, one short sentence"
 }"""
 
 PHOTO_PROMPT = """You are the brain of a small wheeled robot cat toy on the floor.
@@ -77,55 +79,77 @@ Prefer turning toward open floor over driving at nearby obstacles.
 
 """ + ACTION_RULES
 
-ACTIONS = {
-    "forward": forward,
-    "backward": backward,
-    "turn_left": turn_left,
-    "turn_right": turn_right,
-    "spin": spin,
-    "zigzag": zigzag,
-}
-
-# Moves that drive toward what's in front, so the front distance sensor can cut them short
-GUARDED_ACTIONS = {"forward", "zigzag"}
-
 PAUSE = {"action": "pause", "speed": "slow", "duration": 1.0}
 
 camera = None
 client = None
 depth_estimator = None
 cat_detector = None
-searcher = None
+rooms = None
+habits = None
 
 
-def setup():
-    global camera, client, depth_estimator, cat_detector, searcher
-    camera = Picamera2()
-    config = camera.create_still_configuration(
+def open_camera():
+    cam = Picamera2()
+    config = cam.create_still_configuration(
         main={"size": (640, 480)}, transform=Transform(hflip=1, vflip=1))  # camera is mounted upside down
-    camera.configure(config)
-    camera.start()
+    cam.configure(config)
+    cam.start()
     time.sleep(1)  # let camera warm up
+    return cam
 
-    client = OpenAI()
 
+def load_depth():
+    global depth_estimator
+    from depth import DepthEstimator
+    print("Loading depth model...")
+    depth_estimator = DepthEstimator(DEPTH_BACKEND, DEPTH_MODEL, input_width=DEPTH_INPUT_WIDTH)
+
+
+def load_brain(ai_required=True):
+    """The cat detector, taught rooms and the vision model client. With ai_required=False (the
+    phone remote) a missing OpenAI key leaves `client` as None instead of stopping: the robot
+    can still search, and pauses when it would have asked the model."""
+    global client, cat_detector, rooms, habits
     if VISION_INPUT == "depth" or SEARCH:
-        from depth import DepthEstimator
         from cat_detector import CatDetector
-        print("Loading depth model and cat detector...")
-        depth_estimator = DepthEstimator(DEPTH_BACKEND, DEPTH_MODEL, input_width=DEPTH_INPUT_WIDTH)
+        print("Loading cat detector...")
         cat_detector = CatDetector(CAT_DETECTOR_MODEL, score_threshold=CAT_SCORE_THRESHOLD)
-
     if SEARCH:
-        from search import Searcher
         from rooms import RoomModel, Habits
         rooms = RoomModel.load(ROOMS_DIR)
-        habits = None
         if rooms is not None:
             print(f"Rooms taught: {', '.join(rooms.names)}")
             habits = Habits(rooms.names, os.path.join(ROOMS_DIR, "sightings.csv"))
-        searcher = Searcher(capture_rgb, cat_detector.detect, depth01, obstacle_ahead, motors,
-                            CAMERA_HFOV_DEG, rooms, habits)
+    try:
+        client = OpenAI()
+    except Exception as e:
+        if ai_required:
+            raise
+        print(f"⚠️  No vision model ({e}). It can search, but will only pause once it finds her.")
+        client = None
+
+
+def setup():
+    global camera
+    camera = open_camera()
+    if VISION_INPUT == "depth" or SEARCH:
+        load_depth()
+    load_brain()
+
+
+def make_autopilot(gate, report=None, capture=None, depth=None):
+    """Automatic mode (autopilot.py) built from this file's settings, camera and models.
+    The phone remote passes its own `capture` and `depth`, shared with its depth view."""
+    from autopilot import Autopilot
+    from depth import normalize
+    if depth is None and depth_estimator is not None:
+        depth = depth_estimator.predict
+    return Autopilot(capture or capture_rgb, cat_detector.detect if cat_detector else None,
+                     depth, normalize, think, motors, obstacle_ahead, CAMERA_HFOV_DEG, gate,
+                     report=report, search=SEARCH, rooms=rooms, habits=habits,
+                     decision_interval=DECISION_INTERVAL, lost_after_s=LOST_AFTER_S,
+                     play_depth=VISION_INPUT == "depth")
 
 
 def obstacle_ahead():
@@ -137,12 +161,6 @@ def capture_rgb():
     return camera.capture_array()
 
 
-def depth01(frame):
-    """Normalised depth map of a frame, 1 = nearest (for the search)"""
-    from depth import normalize
-    return normalize(depth_estimator.predict(frame))
-
-
 def photo_to_b64(frame):
     """Encode a camera frame as base64 JPEG"""
     frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
@@ -150,11 +168,12 @@ def photo_to_b64(frame):
     return base64.b64encode(jpeg).decode('utf-8')
 
 
-def perceive(frame, cats=None):
+def perceive(frame, cats=None, depth=None):
     """Turn a camera frame into what the vision model sees: (prompt, image_b64, text).
 
     In depth mode the photo itself is dropped here; only the depth image and a
-    line of text about the cat go on. Pass `cats` if the cat detector already ran on this frame.
+    line of text about the cat go on. Pass `cats` and `depth` if they were already made
+    from this frame.
     """
     if VISION_INPUT == "photo":
         return PHOTO_PROMPT, photo_to_b64(frame), "What should I do next?"
@@ -162,16 +181,19 @@ def perceive(frame, cats=None):
     from depth import normalize, depth_to_jpeg_b64
     from cat_detector import describe_cat
 
+    timings = []
     t0 = time.monotonic()
-    depth = depth_estimator.predict(frame)
+    if depth is None:
+        depth = depth_estimator.predict(frame)
+        timings.append(f"depth {time.monotonic() - t0:.2f}s")
     t1 = time.monotonic()
-    timings = f"  ⏱  depth {t1 - t0:.2f}s"
     if cats is None:
         cats = cat_detector.detect(frame)
-        timings += f", cat detector {time.monotonic() - t1:.2f}s"
+        timings.append(f"cat detector {time.monotonic() - t1:.2f}s")
     h, w = frame.shape[:2]
     cat_text = describe_cat(cats, w, h, CAMERA_HFOV_DEG, depth01=normalize(depth))
-    print(timings)
+    if timings:
+        print("  ⏱  " + ", ".join(timings))
     print(f"  🐈 {cat_text}")
     image = depth_to_jpeg_b64(depth, width=DEPTH_IMAGE_WIDTH, gamma=DEPTH_GAMMA)
     return DEPTH_PROMPT, image, f"{cat_text}\nWhat should I do next?"
@@ -197,8 +219,9 @@ def ask_ai(prompt, image_b64, text):
                     ]
                 }
             ],
-            max_tokens=100,
-            temperature=1.0  # high temperature = more unpredictable behavior
+            max_tokens=200,
+            temperature=1.0,  # high temperature = more unpredictable behavior
+            timeout=AI_TIMEOUT_S,
         )
 
         raw = response.choices[0].message.content.strip()
@@ -211,45 +234,27 @@ def ask_ai(prompt, image_b64, text):
 
     except Exception as e:
         print(f"AI error: {e}")
-        return dict(PAUSE, reasoning="API error fallback")
+        return dict(PAUSE, reasoning=f"API error fallback ({type(e).__name__})")
 
 
-def execute_action(action_dict):
-    """Execute a movement action from the AI's response.
-
-    Anything we don't understand becomes a pause, never a move.
-    """
-    action_name = action_dict.get("action", "pause")
-    speed = 1.0 if action_dict.get("speed") == "fast" else 0.5
-    try:
-        duration = min(max(float(action_dict.get("duration", 1.0)), 0.3), 3.0)
-    except (TypeError, ValueError):
-        duration = 1.0
-
-    action_fn = ACTIONS.get(action_name)
-    if action_fn is None:
-        if action_name != "pause":
-            print(f"  ❓ Unknown action {action_name!r}, pausing instead")
-        print(f"  ⏸  Pausing for {duration:.1f}s")
-        stop()
-        time.sleep(duration)
-        return
-
-    guard = obstacle_ahead if action_name in GUARDED_ACTIONS else None
-    print(f"  🚗 {action_name} (speed={speed}, duration={duration:.1f}s)")
-    completed = action_fn(speed=speed, duration=duration, guard=guard)
-    if completed is False:
-        print("  ⚠️  Obstacle ahead, move cut short")
+def last_move_text(last):
+    """Remind the model what it did last time and what it meant to do next: each question
+    is asked fresh, so without this it can't follow its own plan or avoid repeating itself."""
+    if not last:
+        return ""
+    move = f"{last.get('action', '?')} ({last.get('speed', '?')}, {last.get('duration', '?')} s)"
+    plan = f" Your plan then: {str(last['plan'])[:200]}" if last.get("plan") else ""
+    return f"Your last move: {move}.{plan}\n"
 
 
-def next_mode(mode, cat_seen, last_cat, now):
-    """Play while the cat is around; back to searching once she's been gone LOST_AFTER_S.
-    Returns (mode, last time the cat was seen)."""
-    if cat_seen:
-        return "play", now
-    if SEARCH and mode == "play" and now - last_cat > LOST_AFTER_S:
-        return "search", last_cat
-    return mode, last_cat
+def think(frame, cats, depth, last=None):
+    """Ask the vision model what to do. Returns (answer dict, the text it was told)."""
+    prompt, image_b64, text = perceive(frame, cats, depth)
+    text = last_move_text(last) + text
+    if client is None:
+        return dict(PAUSE, reasoning="No vision model on the Pi (no OpenAI key), so pausing"), text
+    print("🧠 Asking AI...")
+    return ask_ai(prompt, image_b64, text), text
 
 
 # ── Main loop ───────────────────────────────────────────
@@ -260,53 +265,13 @@ def main():
     print("╚══════════════════════════════════╝")
     print()
 
+    from autopilot import Gate
     setup()
-    last_decision = 0.0
-    mode = "search" if SEARCH else "play"
-    last_cat = time.monotonic()
-
     try:
-        while True:
-            # Safety check: back away if an obstacle is too close (or the sensor failed)
-            if obstacle_ahead():
-                print("⚠️  Obstacle detected! Backing up...")
-                backward(speed=0.5, duration=0.5)
-                turn_left(speed=0.8, duration=0.5)
-                continue
-
-            if mode == "search":
-                print("🔎 Looking for the cat (on the Pi, no AI)...")
-                searcher.search()
-                mode, last_cat = "play", time.monotonic()
-                print("🎉 Found her, playing!")
-                continue
-
-            # Don't decide more often than DECISION_INTERVAL
-            wait = DECISION_INTERVAL - (time.monotonic() - last_decision)
-            if wait > 0:
-                time.sleep(wait)
-            last_decision = time.monotonic()
-
-            # Capture and think
-            print("📷 Capturing frame...")
-            frame = capture_rgb()
-            cats = cat_detector.detect(frame) if cat_detector is not None else None
-            mode, last_cat = next_mode(mode, bool(cats), last_cat, time.monotonic())
-            if mode == "search":
-                print("😿 Lost her, searching again")
-                continue
-            prompt, image_b64, text = perceive(frame, cats)
-
-            print("🧠 Asking AI...")
-            t = time.monotonic()
-            action = ask_ai(prompt, image_b64, text)
-            print(f"  💬 {action.get('reasoning', '?')} ({time.monotonic() - t:.1f}s)")
-
-            # Execute the action (blocks for the duration, or until an obstacle cuts it short)
-            execute_action(action)
-
+        make_autopilot(Gate(stop)).run()  # the loop itself is in autopilot.py
     except KeyboardInterrupt:
         print("\n🛑 Stopping PiciBot...")
+    finally:
         stop()
         if camera is not None:
             camera.stop()

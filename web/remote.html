@@ -8,46 +8,229 @@
 <style>
   html, body { margin: 0; height: 100%; background: #111; color: #eee;
     font: 16px -apple-system, system-ui, sans-serif; overscroll-behavior: none; }
-  body { display: flex; flex-direction: column; align-items: center; gap: 12px;
+  body { display: flex; flex-direction: column; align-items: center; gap: 10px;
     padding: env(safe-area-inset-top) 12px env(safe-area-inset-bottom); box-sizing: border-box;
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-  #view { width: 100%; max-width: 480px; aspect-ratio: 4 / 3; background: #000; border-radius: 10px;
-    object-fit: contain; margin-top: 12px; }
+  #viewwrap { position: relative; width: 100%; max-width: 480px; aspect-ratio: 4 / 3; margin-top: 12px;
+    flex-shrink: 0; }
+  #view, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 10px; }
+  #view { background: #000; object-fit: contain; }
+  #overlay { pointer-events: none; }
   #status { min-height: 1.4em; text-align: center; }
   #status.warn { color: #ffb347; }
+  #tabs { display: flex; width: min(100%, 480px); background: #222; border-radius: 10px; padding: 3px;
+    box-sizing: border-box; flex-shrink: 0; }
+  #tabs button { flex: 1; padding: 9px; border: 0; border-radius: 8px; background: none; color: #bbb;
+    font-size: 16px; font-weight: 600; }
+  #tabs button.on { background: #444; color: #fff; }
+  .panel { width: min(100%, 480px); display: none; flex-direction: column; align-items: center;
+    flex: 1; min-height: 0; }
+  .panel.on { display: flex; }
   #pad { position: relative; width: min(70vw, 280px); aspect-ratio: 1; border-radius: 50%;
-    background: #222; border: 2px solid #444; touch-action: none; margin-top: auto; }
+    background: #222; border: 2px solid #444; touch-action: none; margin: auto 0; }
   #knob { position: absolute; left: 50%; top: 50%; width: 36%; aspect-ratio: 1; border-radius: 50%;
     background: #5a8dee; transform: translate(-50%, -50%); pointer-events: none; }
-  #stop { width: min(70vw, 280px); padding: 14px; margin-bottom: 16px; border: 0; border-radius: 10px;
-    background: #c0392b; color: #fff; font-size: 18px; font-weight: 600; }
+  #autopanel { gap: 8px; align-items: stretch; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    -webkit-user-select: text; user-select: text; }
+  #autobtn { padding: 12px; border: 0; border-radius: 10px; background: #2e7d4f; color: #fff;
+    font-size: 17px; font-weight: 600; }
+  #autobtn.running { background: #555; }
+  #autobtn:disabled { opacity: 0.5; }
+  .card { background: #1c1c1c; border-radius: 10px; padding: 10px 12px; }
+  .label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: #888; }
+  .big { font-size: 18px; font-weight: 600; margin-top: 2px; }
+  .sub { color: #bbb; font-size: 14px; margin-top: 3px; }
+  .sub:empty { display: none; }
+  #note { color: #ffb347; font-size: 14px; }
+  #note:empty { display: none; }
+  #log { list-style: none; margin: 0; padding: 0; font-size: 14px; }
+  #log li { padding: 6px 0; border-top: 1px solid #2a2a2a; }
+  #log .time { color: #777; font-size: 12px; margin-right: 6px; }
+  #log .safety, #log .safety .time { color: #ffb347; }
+  #log .error, #log .error .time { color: #ff6b5e; }
+  #log .found { color: #7ddc9b; }
+  #log .more { color: #aaa; font-size: 13px; margin-top: 2px; }
+  #stop { width: min(100%, 480px); padding: 16px; margin-bottom: 14px; border: 0; border-radius: 12px;
+    background: #c0392b; color: #fff; font-size: 20px; font-weight: 700; flex-shrink: 0; }
 </style>
 </head>
 <body>
-<img id="view" alt="Depth view">
+<div id="viewwrap"><img id="view" alt="Depth view"><canvas id="overlay"></canvas></div>
 <div id="status">Connecting…</div>
-<div id="pad"><div id="knob"></div></div>
+<div id="tabs"><button id="tabdrive" class="on">Drive</button><button id="tabauto">Automatic</button></div>
+
+<div id="drivepanel" class="panel on">
+  <div id="pad"><div id="knob"></div></div>
+</div>
+
+<div id="autopanel" class="panel">
+  <button id="autobtn">Start automatic mode</button>
+  <div id="note"></div>
+  <div class="card">
+    <div class="label">Doing</div>
+    <div class="big" id="doing">Off</div>
+    <div class="sub" id="doingplan"></div>
+  </div>
+  <div class="card">
+    <div class="label" id="decidedlabel">Last decision</div>
+    <div class="big" id="decided">None yet</div>
+    <div class="sub" id="why"></div>
+    <div class="sub" id="plan"></div>
+  </div>
+  <div class="card">
+    <div class="label">Sees</div>
+    <div class="sub" id="seescat">Nothing yet</div>
+    <div class="sub" id="seesfloor"></div>
+  </div>
+  <div class="card">
+    <div class="label">Log</div>
+    <ul id="log"></ul>
+  </div>
+</div>
+
 <button id="stop">Stop</button>
 <script>
-// The joystick position is sent 10 times a second. If the robot stops hearing from this page
-// (lost signal, page closed, screen locked) it stops the wheels by itself.
-const view = document.getElementById("view");
-const statusEl = document.getElementById("status");
-const pad = document.getElementById("pad");
-const knob = document.getElementById("knob");
+// The page sends the joystick position 10 times a second (centred while in automatic mode).
+// If the robot stops hearing from it (lost signal, page closed, screen locked) it stops by itself:
+// the joystick after half a second, automatic mode after two.
+const $ = (id) => document.getElementById(id);
+const view = $("view"), overlay = $("overlay"), statusEl = $("status"), pad = $("pad"), knob = $("knob");
 let ws = null, busy = false, frameUrl = null;
 let stick = { x: 0, y: 0 }, pointer = null;
+let tab = "drive", mode = "manual", now = {}, fresh = {};
 
 function setStatus(text, warn) {
   statusEl.textContent = text;
   statusEl.className = warn ? "warn" : "";
 }
 
+function send(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+// ── Tabs and buttons ──────────────────────────────────
+function showTab(name) {
+  tab = name;
+  $("tabdrive").classList.toggle("on", name === "drive");
+  $("tabauto").classList.toggle("on", name === "auto");
+  $("drivepanel").classList.toggle("on", name === "drive");
+  $("autopanel").classList.toggle("on", name === "auto");
+  release();
+}
+
+$("tabdrive").addEventListener("click", () => {
+  if (mode !== "manual") send({ type: "auto", on: false });   // only one of them drives
+  showTab("drive");
+});
+$("tabauto").addEventListener("click", () => showTab("auto"));
+$("autobtn").addEventListener("click", () => send({ type: "auto", on: mode === "manual" }));
+$("stop").addEventListener("click", () => { release(); send({ type: "stop" }); });
+
+// ── What automatic mode is doing ──────────────────────
+function clock(t) {
+  return new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function logLine(e) {
+  const li = document.createElement("li");
+  const found = e.kind === "decision" && e.by === "pi" && /^Cat spotted/.test(e.text || "");
+  li.className = found ? "found" : e.kind;
+  const time = document.createElement("span");
+  time.className = "time";
+  time.textContent = clock(e.t);
+  li.append(time, document.createTextNode(e.text || ""));
+  const extra = [];
+  if (e.why) extra.push(`Why: ${e.why}`);
+  if (e.plan && e.kind === "decision") extra.push(`Next: ${e.plan}`);
+  if (e.plan && e.kind === "phase") extra.push(e.plan);
+  for (const line of extra) {
+    const div = document.createElement("div");
+    div.className = "more";
+    div.textContent = line;
+    li.append(div);
+  }
+  const log = $("log");
+  log.prepend(li);
+  while (log.children.length > 40) log.lastChild.remove();
+}
+
+function showAuto(msg) {
+  mode = msg.mode;
+  now = msg.now || {};
+  for (const kind of ["cats", "depth"]) {
+    const e = now[kind];
+    if (e && (!fresh[kind] || fresh[kind].seq !== e.seq)) fresh[kind] = { seq: e.seq, at: Date.now() };
+  }
+  for (const e of msg.events || []) logLine(e);
+
+  const btn = $("autobtn");
+  btn.disabled = !msg.auto_ready || mode === "stopping";
+  btn.classList.toggle("running", mode !== "manual");
+  btn.textContent = mode === "auto" ? "Stop automatic mode"
+    : mode === "stopping" ? "Stopping…" : "Start automatic mode";
+  $("note").textContent = msg.auto_note || "";
+
+  const phase = now.phase, decision = now.decision, cats = now.cats, depth = now.depth;
+  $("doing").textContent = mode === "stopping" ? "Stopping…"
+    : mode === "auto" ? (phase ? phase.text : "Starting…") : "Off";
+  $("doingplan").textContent = mode === "auto" && phase && phase.plan ? phase.plan
+    : mode === "manual" && now.error ? now.error.text : "";
+
+  if (decision) {
+    $("decidedlabel").textContent = decision.by === "ai"
+      ? `Last decision: vision model, ${decision.seconds} s` : "Last decision: on the Pi";
+    $("decided").textContent = decision.text;
+    $("why").textContent = decision.why ? `Why: ${decision.why}` : "";
+    $("plan").textContent = decision.plan ? `Next: ${decision.plan}` : "";
+  }
+  if (cats) {
+    $("seescat").textContent = cats.cats.length
+      ? cats.cats[0].text + (cats.cats.length > 1 ? ` (${cats.cats.length - 1} more)` : "")
+      : "No cat in view";
+  }
+  if (depth) $("seesfloor").textContent = depth.text;
+  drawOverlay();
+}
+
+// Cat boxes, how open each direction looks (bar along the bottom: green = open), and the
+// most open way (white arrow). Drawn only from the last few seconds of automatic mode.
+function drawOverlay() {
+  const w = overlay.clientWidth, h = overlay.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (overlay.width !== Math.round(w * dpr)) { overlay.width = Math.round(w * dpr); overlay.height = Math.round(h * dpr); }
+  const g = overlay.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  if (mode === "manual") return;
+  const recent = (kind) => now[kind] && fresh[kind] && Date.now() - fresh[kind].at < 3000;
+  if (recent("depth")) {
+    const s = now.depth.sectors, bw = w / s.length;
+    s.forEach((c, i) => {
+      g.fillStyle = `hsla(${120 * (1 - c)}, 80%, 50%, 0.75)`;
+      g.fillRect(i * bw + 1, h - 10, bw - 2, 8);
+    });
+    const x = Math.min(Math.max(now.depth.open_x, 0), 1) * w;
+    g.strokeStyle = "#fff"; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(w / 2, h - 14); g.lineTo(x, h * 0.55); g.stroke();
+    g.beginPath(); g.arc(x, h * 0.55, 5, 0, 2 * Math.PI); g.fillStyle = "#fff"; g.fill();
+  }
+  if (recent("cats")) {
+    g.lineWidth = 3; g.font = "600 13px -apple-system, system-ui, sans-serif";
+    for (const c of now.cats.cats) {
+      const [x1, y1, x2, y2] = c.box;
+      g.strokeStyle = "#39e67a";
+      g.strokeRect(x1 * w, y1 * h, (x2 - x1) * w, (y2 - y1) * h);
+      g.fillStyle = "#39e67a";
+      g.fillText(`cat ${c.score.toFixed(2)}`, x1 * w + 4, Math.max(y1 * h - 5, 14));
+    }
+  }
+}
+
+// ── Connection ────────────────────────────────────────
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.binaryType = "blob";
-  ws.onopen = () => setStatus("Connected");
+  ws.onopen = () => { setStatus("Connected"); $("log").textContent = ""; };
   ws.onmessage = (event) => {
     if (event.data instanceof Blob) {        // one depth frame, JPEG
       const url = URL.createObjectURL(event.data);
@@ -61,18 +244,23 @@ function connect() {
       busy = true;
       setStatus("Another phone is driving. Close it there, then reload.", true);
     } else if (msg.type === "status") {
+      showAuto(msg);
       const d = msg.distance_cm === null ? "no reading" : `${msg.distance_cm} cm`;
-      if (msg.blocked) setStatus(`Something ahead (${d}). Back up or turn.`, true);
+      if (msg.mode === "auto") setStatus(`Automatic mode is driving. Ahead: ${d}`);
+      else if (msg.mode === "stopping") setStatus("Stopping automatic mode…", true);
+      else if (msg.blocked) setStatus(`Something ahead (${d}). Back up or turn.`, true);
       else setStatus(`Ahead: ${d}`);
     }
   };
   ws.onclose = () => {
     if (busy) return;
+    mode = "manual";
     setStatus("Disconnected, reconnecting…", true);
     setTimeout(connect, 2000);
   };
 }
 
+// ── Joystick ──────────────────────────────────────────
 function moveKnob() {
   knob.style.left = `${50 + stick.x * 32}%`;
   knob.style.top = `${50 - stick.y * 32}%`;
@@ -99,12 +287,13 @@ pad.addEventListener("pointerdown", (e) => { pointer = e.pointerId; pad.setPoint
 pad.addEventListener("pointermove", (e) => { if (e.pointerId === pointer) track(e); });
 pad.addEventListener("pointerup", (e) => { if (e.pointerId === pointer) release(); });
 pad.addEventListener("pointercancel", release);
-document.getElementById("stop").addEventListener("click", release);
 document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
+window.addEventListener("resize", drawOverlay);
 
 setInterval(() => {
-  if (ws && ws.readyState === WebSocket.OPEN && !document.hidden) {
-    ws.send(JSON.stringify({ x: +stick.x.toFixed(3), y: +stick.y.toFixed(3) }));
+  if (!document.hidden) {
+    const s = tab === "drive" && mode === "manual" ? stick : { x: 0, y: 0 };
+    send({ x: +s.x.toFixed(3), y: +s.y.toFixed(3) });
   }
 }, 100);
 

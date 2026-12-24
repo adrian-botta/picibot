@@ -135,6 +135,29 @@ def test_search_returns_straight_away_if_cat_in_view():
     assert [name for name, _, _ in robot.log] == ["stop"]
 
 
+def test_sector_clutter_left_to_right():
+    d = np.full((480, 640), 0.9, np.float32)
+    d[:, 540:] = 0.05  # open far right
+    sectors = search.sector_clutter(d, 66)
+    assert len(sectors) == search.N_SECTORS
+    bearings = [b for b, _ in sectors]
+    assert bearings == sorted(bearings) and bearings[0] < 0 < bearings[-1]
+    assert sectors[-1][1] < 0.1 < sectors[0][1]
+
+
+def test_search_says_what_it_is_doing():
+    robot = FakeRobot(cat_at=search.LEG_S[1] + 30)
+    events = []
+    searcher(robot, report=events.append).search()
+    phases = [e["text"] for e in events if e["kind"] == "phase" and e["log"]]
+    assert phases[0] == "Exploring" and "Looking all around" in phases
+    assert any(t.startswith("Searching here") for t in phases)
+    steps = [e for e in events if e["kind"] == "decision" and not e["log"]]
+    assert steps and "toward the most open floor" in steps[0]["text"]
+    assert "right" in steps[0]["text"]  # the open side
+    assert events[-1]["text"].startswith("Cat spotted") and events[-1]["log"]
+
+
 def test_jiggle_stays_in_place():
     robot = FakeRobot()
     assert searcher(robot).jiggle(2) is None

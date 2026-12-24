@@ -35,7 +35,9 @@ above take over; if she's gone for 20 seconds, it starts searching again.
 2. **Look locally** — on the Pi, make a depth map (Depth Anything V2 Small) and find the cat
    (YOLOX-Nano). The cat becomes one line of text: direction, size in view, nearness.
 3. **Think** — send the depth image and that line to the vision model with a prompt to behave
-   like a skittish cat toy; get back a JSON action (`forward`, `spin`, `zigzag`, `pause`, …).
+   like a skittish cat toy; get back a JSON action (`forward`, `spin`, `zigzag`, `pause`, …)
+   with a one-sentence reason and a plan for the next few moves. The next question reminds it
+   of its last move and plan, so it can follow the plan and not repeat itself.
 4. **Act** — translate that into GPIO motor commands. Anything unexpected becomes a pause.
 5. **Stay safe** — the ultrasonic sensor is checked every 50 ms while driving forward and cuts
    the move short; between moves it triggers a back-up-and-turn. A failed reading counts as
@@ -77,12 +79,13 @@ Full parts list, wiring, and GPIO pinout are in [`docs/picibot-design.md`](docs/
 
 | File | Purpose |
 |------|---------|
-| `picibot.py` | Main loop: search until the cat is found, then see → think → act |
+| `picibot.py` | Settings, prompts, camera and models; runs automatic mode from the terminal |
+| `autopilot.py` | Automatic mode's loop (search, then see → think → act), and how it stops |
 | `search.py` | Search mode on the Pi: head for open space, scan, jiggle, wait |
 | `rooms.py` | Room recognition from taught photos + where Pici is found when |
 | `motors.py` | Motor control (forward, turn, spin, zigzag, stop) |
 | `sensor.py` | HC-SR04 distance + obstacle helpers |
-| `remote.py`, `web/remote.html` | Drive from your phone over Tailscale, depth view only |
+| `remote.py`, `web/remote.html` | Drive or watch automatic mode from your phone over Tailscale, depth view only |
 | `depth.py` | Depth Anything V2 on the Pi (onnxruntime or torch) + depth image for the model |
 | `cat_detector.py` | YOLOX-Nano cat detector + the text line sent to the model |
 | `local_planner.py` | v2 Layer 3 arc planner (tested, not wired in until Layer 4 exists) |
@@ -235,7 +238,40 @@ python remote.py              # Ctrl+C to stop. Don't run picibot.py at the same
 
 On your phone, with Tailscale on, open the address from step 5 in Safari. Hold and drag the
 blue knob to drive; let go or tap **Stop** to stop. "Add to Home Screen" makes it open like an
-app. `python remote.py --no-camera` drives without the depth view (lighter on the battery).
+app. `python remote.py --no-camera` drives without the depth view or automatic mode (lighter
+on the battery).
+
+### Watching automatic mode
+
+Tap **Automatic**, then **Start automatic mode**. The robot drives itself with the same loop as
+`picibot.py` (search on the Pi until it sees Pici, then ask the vision model every few seconds),
+and the page shows what it's doing as it goes:
+
+- **Doing:** the current step and what it plans next, e.g. "Exploring: head for open floor for
+  24 s, then stop, look all around, jiggle and wait".
+- **Last decision:** the move it chose. For the vision model's moves you also get its reason
+  ("Why") and its plan ("Next"), and how long it took to answer.
+- **Sees:** the cat detector's finding (direction, how much of the view, how sure) and the most
+  open floor.
+- On the depth view: a green box around the cat, a bar along the bottom showing how open each
+  direction looks (green open, red cluttered) and a white line to the most open way.
+- **Log:** the last 40 steps, decisions and safety stops, newest first.
+
+The depth view shows the depth maps the robot is deciding from. While it scans and waits it
+only runs the cat detector, so the view then refreshes about every 2 seconds.
+
+Only one thing drives at a time: the joystick is off while automatic mode runs. **Stop** stops
+the wheels at once and ends automatic mode, from either tab; so does tapping **Drive**.
+Automatic mode also stops if the phone goes quiet for 2 seconds (`AUTO_DEADMAN_S`: lost signal,
+page closed, screen locked) or disconnects. Its moves keep `picibot.py`'s front sensor guard, and
+it moves at `picibot.py`'s speeds (up to full power for "fast"), not the joystick's 0.6 cap.
+
+It needs `VISION_INPUT = "depth"` in `picibot.py` (the page says so if it's set to "photo",
+because that would send the camera photo out), the cat detector model, and an OpenAI key in the
+environment (`OPENAI_API_KEY`, as for `picibot.py`). Without the key it still searches, but
+pauses instead of playing once it finds her. If you start it at boot with systemd, add
+`Environment=OPENAI_API_KEY=...` to the service, or `EnvironmentFile=` pointing at a file only
+your user can read.
 
 Running the depth model while driving draws a lot of power. If the Pi reports low voltage
 (`vcgencmd get_throttled` not `0x0`), use a 5 V 5 A power bank.
