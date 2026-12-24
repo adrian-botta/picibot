@@ -12,7 +12,7 @@ def test_api_error_falls_back_to_pause(monkeypatch):
                     raise ConnectionError("offline")
 
     monkeypatch.setattr(picibot, "client", Broken)
-    assert picibot.ask_ai("p", "img", "t")["action"] == "pause"
+    assert picibot.ask_ai("p", "img", "t")["legs"][0]["go"] == "pause"
 
 
 def test_depth_mode_sends_no_photo(monkeypatch):
@@ -46,16 +46,20 @@ def test_model_is_reminded_of_its_last_move_and_plan(monkeypatch):
 
     def fake_ask(prompt, image_b64, text):
         seen["text"] = text
-        return {"action": "spin", "reasoning": "r", "plan": "p"}
+        return {"legs": [{"go": "spin"}], "reasoning": "r", "plan": "p"}
 
     monkeypatch.setattr(picibot, "perceive", lambda f, c, d: ("prompt", "img", "Cat detector: x."))
     monkeypatch.setattr(picibot, "ask_ai", fake_ask)
     monkeypatch.setattr(picibot, "client", object())
-    answer, told = picibot.think(None, [], None, {"action": "zigzag", "speed": "fast",
-                                                  "duration": 2, "plan": "then bolt left"})
-    assert answer["action"] == "spin"
+    last = {"legs": [{"go": "zigzag", "speed": "fast", "seconds": 2},
+                     {"go": "heading", "heading_deg": -40, "seconds": 1}],
+            "plan": "then bolt left", "doing": "Zigzag, fast, 2.0 s, 1.2 s left"}
+    answer, told = picibot.think(None, [], None, last)
+    assert answer["legs"][0]["go"] == "spin"
     assert told == seen["text"]
-    assert told.startswith("Your last move: zigzag (fast, 2 s). Your plan then: then bolt left")
+    assert told.startswith("Your current plan: Zigzag, fast, 2.0 s, then head 40° left, slow, "
+                           "1.0 s. Doing now: Zigzag, fast, 2.0 s, 1.2 s left. "
+                           "Your plan after that: then bolt left")
     assert told.endswith("Cat detector: x.")
     _, first = picibot.think(None, [], None, None)
     assert first == "Cat detector: x."
@@ -65,11 +69,14 @@ def test_no_vision_model_means_pause(monkeypatch):
     monkeypatch.setattr(picibot, "perceive", lambda f, c, d: ("prompt", "img", "t"))
     monkeypatch.setattr(picibot, "client", None)
     answer, _ = picibot.think(None, [], None)
-    assert answer["action"] == "pause"
+    assert answer["legs"][0]["go"] == "pause"
 
 
 def test_prompt_asks_for_reasons_and_a_plan():
     assert '"plan"' in picibot.ACTION_RULES and '"reasoning"' in picibot.ACTION_RULES
+    import autopilot
+    for go in autopilot.GOALS + autopilot.TRICKS:
+        assert f'"{go}"' in picibot.ACTION_RULES  # every leg the robot understands is offered
 
 
 def test_camera_fov_is_the_standard_lens():

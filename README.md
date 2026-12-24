@@ -3,10 +3,12 @@
 An AI-powered cat toy: a small wheeled robot that watches the world through a camera,
 asks a vision model what to do, and drives around unpredictably to keep a cat entertained.
 
-It runs on a Raspberry Pi 5. Every few seconds it captures a frame, turns it into a depth map
-and looks for the cat on the Pi itself, then sends only the depth map and the cat's position to
-a vision model. The model replies with a movement (dart away, spin, zigzag, creep closer…) based
-on whether there's a cat — and how close. An ultrasonic sensor stops it from driving into walls.
+It runs on a Raspberry Pi 5. A few times a second it captures a frame, turns it into a depth map
+and looks for the cat on the Pi itself. About once a second it sends only the depth map and the
+cat's position to a vision model, which plans where to go next (dart away, curve toward her,
+take the gap between two chairs, spin…) based on whether there's a cat — and how close. The Pi
+steers there itself in smooth curves, from every depth frame, without stopping to wait for the
+model. An ultrasonic sensor stops it from driving into walls.
 The camera photo never leaves the robot (unless you set `VISION_INPUT = "photo"`).
 
 When the cat isn't around, it goes looking for her on the Pi alone, with no cloud call: it
@@ -22,7 +24,7 @@ above take over; if she's gone for 20 seconds, it starts searching again.
    (Arducam)    │                └▶ cat detector (YOLOX-Nano) ─────┤            │
                 │      only depth image + cat text leave the Pi ◀──┘            │
                 │                          │                                    │
-                │          OpenAI vision (gpt-4.1-mini) ──▶ JSON action         │
+                │          OpenAI vision (gpt-4.1-mini) ──▶ JSON plan           │
                 │        ▲                                              │        │
                 │        │                                              ▼        │
   HC-SR04 ─────▶│  obstacle check ──────────────────────────────▶  drive motors │
@@ -34,14 +36,22 @@ above take over; if she's gone for 20 seconds, it starts searching again.
 1. **See** — grab a camera frame (`picamera2` + OpenCV).
 2. **Look locally** — on the Pi, make a depth map (Depth Anything V2 Small) and find the cat
    (YOLOX-Nano). The cat becomes one line of text: direction, size in view, nearness.
-3. **Think** — send the depth image and that line to the vision model with a prompt to behave
-   like a skittish cat toy; get back a JSON action (`forward`, `spin`, `zigzag`, `pause`, …)
-   with a one-sentence reason and a plan for the next few moves. The next question reminds it
-   of its last move and plan, so it can follow the plan and not repeat itself.
-4. **Act** — translate that into GPIO motor commands. Anything unexpected becomes a pause.
-5. **Stay safe** — the ultrasonic sensor is checked every 50 ms while driving forward and cuts
-   the move short; between moves it triggers a back-up-and-turn. A failed reading counts as
-   an obstacle. None of this waits on the cloud.
+3. **Plan** — in the background, at most every `DECISION_INTERVAL` (1 s), send the depth image
+   and that line to the vision model with a prompt to behave like a skittish cat toy. It
+   answers with a JSON plan of up to 3 legs, done one after another: toward Pici, away from
+   her, to open floor, a direction it picked from the depth map (`heading_deg`), or a trick in
+   place (`zigzag`, `spin`, `pause`), each with a speed and a time, plus a one-sentence reason.
+   A newer plan replaces the old one. The next question reminds it of its plan and how far
+   along it is. Anything unexpected becomes a pause.
+4. **Steer** — for every depth frame, the Pi works out where the current leg's goal is now
+   (it re-finds Pici each frame), picks a steering arc toward it that avoids the cluttered parts
+   of the view (`local_planner.py`), and sets the left and right wheels to different powers to
+   follow that curve. Goals far off to one side are turned to in place first. The wheels keep
+   turning between frames, so it doesn't stop and go. See `autopilot.py`.
+5. **Stay safe** — the ultrasonic sensor is checked 20 times a second while steering and stops
+   any forward motion, and every 50 ms during a zigzag; between frames it triggers a
+   back-up-and-turn. A failed reading counts as an obstacle, and steering stops the wheels if
+   the loop stalls for a second. None of this waits on the cloud.
 
 ## Finding the cat
 
@@ -80,7 +90,7 @@ Full parts list, wiring, and GPIO pinout are in [`docs/picibot-design.md`](docs/
 | File | Purpose |
 |------|---------|
 | `picibot.py` | Settings, prompts, camera and models; runs automatic mode from the terminal |
-| `autopilot.py` | Automatic mode's loop (search, then see → think → act), and how it stops |
+| `autopilot.py` | Automatic mode's loop (search, then play: the model plans in the background, the Pi steers each frame), and how it stops |
 | `search.py` | Search mode on the Pi: head for open space, scan, jiggle, wait |
 | `rooms.py` | Room recognition from taught photos + where Pici is found when |
 | `motors.py` | Motor control (forward, turn, spin, zigzag, stop) |
@@ -148,16 +158,19 @@ Or skip ONNX: `pip install torch transformers` on the Pi and set `DEPTH_BACKEND 
 | `DEPTH_INPUT_WIDTH` | Depth model input width. 308 default; 518 = best quality, about 4× slower |
 | `DEPTH_GAMMA` | Brightness curve of the depth image. 0.5 default shows more far-away detail; 1 = linear (near things stand out more) |
 | `CAT_SCORE_THRESHOLD` | Raise if it sees cats that aren't there, lower if it misses yours |
-| `DECISION_INTERVAL` | Minimum seconds between decisions |
+| `DECISION_INTERVAL` | Minimum seconds between asking the vision model for a new plan (it's asked in the background while driving) |
 | `SEARCH` | `True` (default): look for the cat on the Pi when she's not in view. `False`: the old random wander via the AI |
 | `LOST_AFTER_S` | Seconds without seeing her while playing before it searches again |
 
 Search timings (`LEG_S`, `JIGGLE_S`, `WAIT_S`, `TURN_DEG_PER_S`, …) are at the top of `search.py`.
+Steering settings (`STEER_GAIN`, `PIVOT_POWER`, `STEER_WATCHDOG_S`, and `BLOCKED_CLUTTER` for
+when a slice of the depth map counts as blocked) are at the top of `autopilot.py`. Steering
+also uses `TURN_DEG_PER_S` to estimate how far it has turned, so calibrate that first.
 
 ### Cooling
 
-Fit a fan or active cooler. Without one, depth at the default settings (one frame every 3 s)
-reached 84.8°C in five minutes, which is where the Pi starts slowing itself down. Check with
+Fit a fan or active cooler. Without one, depth at one frame every 3 s reached 84.8°C in five
+minutes. Playing now makes depth maps continuously (about 3 a second), so a cooler is a must, which is where the Pi starts slowing itself down. Check with
 `vcgencmd measure_temp`; `vcgencmd get_throttled` prints `0x0` if it has never throttled since boot.
 
 ## Running
@@ -244,17 +257,21 @@ on the battery).
 ### Watching automatic mode
 
 Tap **Automatic**, then **Start automatic mode**. The robot drives itself with the same loop as
-`picibot.py` (search on the Pi until it sees Pici, then ask the vision model every few seconds),
+`picibot.py` (search on the Pi until it sees Pici, then play: the model plans, the Pi steers),
 and the page shows what it's doing as it goes:
 
 - **Doing:** the current step and what it plans next, e.g. "Exploring: head for open floor for
   24 s, then stop, look all around, jiggle and wait".
-- **Last decision:** the move it chose. For the vision model's moves you also get its reason
-  ("Why") and its plan ("Next"), and how long it took to answer.
+- **Doing** while playing shows how it's steering right now, e.g. "Toward Pici: curving 12°
+  right" or "Head 90° left: turning in place left".
+- **Last decision:** the plan it chose, e.g. "Head 20° right, slow, 2.0 s, then spin, fast,
+  1.0 s". For the vision model's plans you also get its reason ("Why") and what it means to do
+  after ("Next"), and how long it took to answer (the robot keeps driving meanwhile).
 - **Sees:** the cat detector's finding (direction, how much of the view, how sure) and the most
   open floor.
 - On the depth view: a green box around the cat, a bar along the bottom showing how open each
-  direction looks (green open, red cluttered) and a white line to the most open way.
+  direction looks (green open, red cluttered), a white line to the most open way, and a blue
+  curve for the way it's steering.
 - **Log:** the last 40 steps, decisions and safety stops, newest first.
 
 The depth view shows the depth maps the robot is deciding from. While it scans and waits it
@@ -264,7 +281,8 @@ Only one thing drives at a time: the joystick is off while automatic mode runs. 
 the wheels at once and ends automatic mode, from either tab; so does tapping **Drive**.
 Automatic mode also stops if the phone goes quiet for 2 seconds (`AUTO_DEADMAN_S`: lost signal,
 page closed, screen locked) or disconnects. Its moves keep `picibot.py`'s front sensor guard, and
-it moves at `picibot.py`'s speeds (up to full power for "fast"), not the joystick's 0.6 cap.
+it moves at `picibot.py`'s speeds (up to full power for "fast", 0.6 when turning in place), not
+the joystick's 0.6 cap.
 
 It needs `VISION_INPUT = "depth"` in `picibot.py` (the page says so if it's set to "photo",
 because that would send the camera photo out), the cat detector model, and an OpenAI key in the

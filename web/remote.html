@@ -157,7 +157,7 @@ function logLine(e) {
 function showAuto(msg) {
   mode = msg.mode;
   now = msg.now || {};
-  for (const kind of ["cats", "depth"]) {
+  for (const kind of ["cats", "depth", "steer"]) {
     const e = now[kind];
     if (e && (!fresh[kind] || fresh[kind].seq !== e.seq)) fresh[kind] = { seq: e.seq, at: Date.now() };
   }
@@ -173,7 +173,10 @@ function showAuto(msg) {
   const phase = now.phase, decision = now.decision, cats = now.cats, depth = now.depth;
   $("doing").textContent = mode === "stopping" ? "Stopping…"
     : mode === "auto" ? (phase ? phase.text : "Starting…") : "Off";
-  $("doingplan").textContent = mode === "auto" && phase && phase.plan ? phase.plan
+  const steering = mode === "auto" && phase && phase.mode === "play" && now.steer && fresh.steer
+    && Date.now() - fresh.steer.at < 3000;
+  $("doingplan").textContent = steering ? now.steer.text
+    : mode === "auto" && phase && phase.plan ? phase.plan
     : mode === "manual" && now.error ? now.error.text : "";
 
   if (decision) {
@@ -212,6 +215,12 @@ function drawOverlay() {
     g.strokeStyle = "#fff"; g.lineWidth = 3;
     g.beginPath(); g.moveTo(w / 2, h - 14); g.lineTo(x, h * 0.55); g.stroke();
     g.beginPath(); g.arc(x, h * 0.55, 5, 0, 2 * Math.PI); g.fillStyle = "#fff"; g.fill();
+  }
+  if (recent("steer") && (now.steer.left || now.steer.right)) {   // the way it's steering now
+    const x = Math.min(Math.max(now.steer.x, 0), 1) * w;
+    g.strokeStyle = "#4dd2ff"; g.lineWidth = 4;
+    g.beginPath(); g.moveTo(w / 2, h - 14);
+    g.quadraticCurveTo(w / 2, h * 0.6, x, h * 0.4); g.stroke();
   }
   if (recent("cats")) {
     g.lineWidth = 3; g.font = "600 13px -apple-system, system-ui, sans-serif";
