@@ -34,6 +34,7 @@ class FakeRobot:
         self.cat_from = cat_from        # cat is in frames from this look on (None = never)
         self.obstacle_on = set(obstacle_on)
         self.obstacle_calls = 0
+        self.drives = []                # steering's wheel powers
 
     def _move(self, name):
         def move(speed=1.0, duration=None, guard=None):
@@ -51,6 +52,9 @@ class FakeRobot:
 
     def stop(self):
         self.stops += 1
+
+    def drive(self, left, right):
+        self.drives.append((left, right))
 
     def clock(self):
         return self.t
@@ -75,6 +79,8 @@ class FakeRobot:
 def make(robot, think, gate=None, events=None, **kw):
     gate = gate or Gate(robot.stop)
     kw.setdefault("decision_interval", 0)
+    kw.setdefault("min_frame_s", 0)
+    kw.setdefault("think_in_background", False)
     return Autopilot(robot.capture, robot.find_cats, robot.depth, lambda d: d, think, robot,
                      robot.obstacle_ahead, 66, gate, report=(events.append if events is not None
                                                              else None),
@@ -135,53 +141,145 @@ def test_gated_motors_only_expose_timed_moves():
         m.forward(speed=1.0)  # a move with no duration would be left running
 
 
-# ── One move from the vision model's answer ───────────────
+# ── The model's plan ──────────────────────────────────────
 
-@pytest.fixture
-def calls():
-    log = []
-
-    def fake(name):
-        def move(speed, duration, guard=None):
-            log.append((name, speed, duration, guard))
-            return True
-        return move
-    actions = {n: fake(n) for n in autopilot.MOVES}
-    sleep = lambda s: log.append(("sleep", s))  # noqa: E731
-    return log, actions, sleep
+def test_unknown_or_broken_answers_pause():
+    pause = [autopilot.PAUSE_LEG]
+    assert autopilot.parse_plan("not a dict") == pause
+    assert autopilot.parse_plan({"action": "forward"}) == pause   # the old format
+    assert autopilot.parse_plan({"legs": []}) == pause
+    (leg,) = autopilot.parse_plan({"legs": [{"go": "moonwalk", "seconds": 2}]})
+    assert leg.go == "pause" and leg.seconds == 2
 
 
-def test_unknown_action_pauses(calls):
-    log, actions, sleep = calls
-    done = autopilot.execute_action({"action": "moonwalk", "speed": "fast", "duration": 2},
-                                    actions, None, sleep, lambda: None)
-    assert done == ("pause", True)
-    assert log == [("sleep", 2.0)]
+def test_plan_is_clamped():
+    legs = autopilot.parse_plan({"legs": [
+        {"go": "heading", "heading_deg": 999, "speed": "fast", "seconds": 9},
+        {"go": "cat", "heading_deg": "nan", "seconds": "soon"},
+        "junk",
+        {"go": "spin"}]})
+    assert len(legs) == autopilot.MAX_LEGS
+    assert (legs[0].heading_deg, legs[0].speed, legs[0].seconds) == (180, 1.0, 3.0)
+    assert (legs[1].go, legs[1].heading_deg, legs[1].speed, legs[1].seconds) == ("cat", 0, 0.5, 1.0)
+    assert legs[2].go == "pause"
 
 
-def test_bad_duration_or_answer_pauses_safely(calls):
-    log, actions, sleep = calls
-    autopilot.execute_action({"action": "pause", "duration": "soon"}, actions, None, sleep,
-                             lambda: None)
-    autopilot.execute_action("not a dict", actions, None, sleep, lambda: None)
-    autopilot.execute_action({"action": "forward", "duration": "nan"}, actions, None, sleep,
-                             lambda: None)
-    assert log[:2] == [("sleep", 1.0), ("sleep", 1.0)]
-    assert log[2][:3] == ("forward", 0.5, 1.0)
+def test_plan_reads_well_on_the_phone():
+    answer = {"legs": [{"go": "heading", "heading_deg": 20, "seconds": 2},
+                       {"go": "spin", "speed": "fast", "seconds": 1}]}
+    assert autopilot.describe_plan(answer) == "Head 20° right, slow, 2.0 s, then spin, fast, 1.0 s"
+    assert autopilot.describe_plan({}) == "Pause, 1.0 s"
 
 
-def test_forward_and_zigzag_are_guarded(calls):
-    log, actions, sleep = calls
-    guard = object()
-    for a in ({"action": "forward", "speed": "fast", "duration": 9},
-              {"action": "zigzag", "speed": "slow", "duration": 1},
-              {"action": "turn_left", "speed": "slow", "duration": 1}):
-        autopilot.execute_action(a, actions, guard, sleep, lambda: None)
-    (n1, s1, d1, g1), (n2, s2, _, g2), (n3, _, _, g3) = log
-    assert (n1, s1, d1) == ("forward", 1.0, 3.0)
-    assert (n2, s2) == ("zigzag", 0.5)
-    assert g1 is guard and g2 is guard
-    assert n3 == "turn_left" and g3 is None
+# ── Steering maths ────────────────────────────────────────
+
+def test_arc_powers_slow_the_inside_wheel():
+    assert autopilot.arc_powers(0, 0.5, 30) == (0.5, 0.5)
+    left, right = autopilot.arc_powers(30, 1.0, 30)
+    assert left == 1.0 and right == pytest.approx(1 - autopilot.STEER_GAIN)
+    left, right = autopilot.arc_powers(-15, 1.0, 30)
+    assert right == 1.0 and 0 < left < 1
+
+
+def test_yaw_rate_matches_search_turns():
+    import search
+    assert autopilot.yaw_rate(search.TURN_SPEED, -search.TURN_SPEED) == search.TURN_DEG_PER_S
+    assert autopilot.yaw_rate(0.5, 0.5) == 0
+    assert autopilot.yaw_rate(0.2, 0.6) < 0  # right wheel faster: turning left
+
+
+def test_blocked_sectors_only_when_clearly_worse():
+    sectors = [(-30, 0.95), (0, 0.9), (30, 0.4)]
+    assert autopilot.blocked_sectors(sectors) == [True, True, False]
+    assert autopilot.blocked_sectors([(-30, 0.9), (0, 0.85)]) == [False, False]  # all alike
+    assert autopilot.blocked_sectors([]) == []
+    assert autopilot.wrap_deg(190) == -170 and autopilot.wrap_deg(-190) == 170
+
+
+class Wheels:
+    def __init__(self):
+        self.log = []
+
+    def __call__(self, left, right):
+        self.log.append((left, right))
+
+    @property
+    def now(self):
+        return self.log[-1] if self.log else (0.0, 0.0)
+
+
+def make_steering(obstacle=lambda: False):
+    t = [0.0]
+    wheels = Wheels()
+    gate = Gate(lambda: wheels(0.0, 0.0))
+    steer = autopilot.Steering(wheels, gate, obstacle, clock=lambda: t[0])
+    return steer, wheels, gate, t
+
+
+def test_steering_stops_forward_for_the_front_sensor_but_lets_it_turn():
+    blocked = [False]
+    steer, wheels, _, _ = make_steering(lambda: blocked[0])
+    steer.set(0.6, 0.4)
+    steer.tick()
+    assert wheels.now == (0.6, 0.4) and not steer.blocked
+    blocked[0] = True
+    steer.tick()
+    assert wheels.now == (0.0, 0.0) and steer.blocked
+    steer.set(-0.6, 0.6)  # turning in place is still allowed
+    steer.tick()
+    assert wheels.now == (-0.6, 0.6)
+
+
+def test_steering_watchdog_stops_a_stuck_loop():
+    steer, wheels, _, t = make_steering()
+    steer.set(0.5, 0.5)
+    steer.tick()
+    t[0] = autopilot.STEER_WATCHDOG_S + 0.1
+    steer.tick()
+    assert wheels.now == (0.0, 0.0)
+    n = len(wheels.log)
+    steer.tick()
+    assert len(wheels.log) == n  # idle now: leaves the wheels alone
+
+
+def test_steering_estimates_yaw_and_stops_a_turn_in_time():
+    steer, wheels, _, t = make_steering()
+    rate = autopilot.yaw_rate(0.6, -0.6)
+    steer.set(0.6, -0.6, until_yaw=rate * 0.5)   # turn right for about half a second
+    for i in range(1, 12):
+        steer.tick()
+        steer.set(0.6, -0.6, until_yaw=rate * 0.5)  # the loop keeps asking
+        t[0] = i * 0.05
+    assert wheels.now == (0.0, 0.0)
+    assert steer.yaw == pytest.approx(rate * 0.5, abs=rate * 0.06)
+
+
+def test_steering_release_and_closed_gate_stop_the_wheels():
+    steer, wheels, gate, _ = make_steering()
+    steer.set(0.5, 0.5)
+    steer.tick()
+    steer.release()
+    assert wheels.now == (0.0, 0.0)
+    n = len(wheels.log)
+    steer.tick()
+    assert len(wheels.log) == n  # released: timed moves can use the wheels
+    steer.set(0.5, 0.5)
+    gate.close()
+    steer.tick()
+    assert wheels.now == (0.0, 0.0)
+
+
+def test_steering_thread_ends_with_the_gate():
+    wheels = Wheels()
+    gate = Gate(lambda: wheels(0.0, 0.0))
+    steer = autopilot.Steering(wheels, gate, lambda: False)
+    steer.start()
+    steer.set(0.5, 0.5)
+    time.sleep(0.15)
+    assert wheels.now == (0.5, 0.5)
+    gate.close()
+    steer._thread.join(1)
+    assert not steer._thread.is_alive() and wheels.now == (0.0, 0.0)
 
 
 def test_next_mode_hands_over_and_back():
@@ -213,6 +311,11 @@ def test_thoughts_keep_latest_and_log():
 
 # ── A whole run ───────────────────────────────────────────
 
+def plan(*legs, **extra):
+    return dict({"legs": list(legs), "reasoning": "Cat is close", "plan": "Spin, then dart off"},
+                **extra)
+
+
 def test_run_searches_plays_reports_and_stops():
     robot = FakeRobot(cat_from=0)
     events, thought = [], []
@@ -221,29 +324,108 @@ def test_run_searches_plays_reports_and_stops():
         thought.append((len(cats), depth is not None, last))
         if len(thought) == 3:
             gate.close()  # Stop pressed while the model was thinking
-        return ({"action": "zigzag", "speed": "fast", "duration": 1,
-                 "reasoning": "Cat is close", "plan": "Spin, then dart off"}, "Cat detector: ...")
+        return (plan({"go": "zigzag", "speed": "fast", "seconds": 1}), "Cat detector: ...")
 
     pilot, gate = make(robot, think, events=events)
     pilot.run()  # returns once stopped
 
     assert len(thought) == 3
-    assert thought[0][2] is None and thought[1][2]["plan"] == "Spin, then dart off"
+    assert thought[0][2] is None
+    assert thought[1][2]["plan"] == "Spin, then dart off" and "doing" in thought[1][2]
     assert all(n == 1 and has_depth for n, has_depth, _ in thought)
     kinds = [e["kind"] for e in events]
-    assert "cats" in kinds and "depth" in kinds
+    assert "cats" in kinds and "depth" in kinds and "steer" in kinds
     spotted = [e for e in events if e["kind"] == "decision" and e.get("by") == "pi"
                and e["text"].startswith("Cat spotted")]
     assert spotted
     ai = [e for e in events if e.get("by") == "ai"]
     assert len(ai) == 2  # the third answer came after Stop and wasn't acted on
-    assert ai[0]["text"] == "Zigzag, fast, for 1.0 s"
+    assert ai[0]["text"] == "Zigzag, fast, 1.0 s"
     assert ai[0]["why"] == "Cat is close" and ai[0]["plan"] == "Spin, then dart off"
-    assert [m[0] for m in robot.moves] == ["zigzag", "zigzag"]
+    assert [m[0] for m in robot.moves] == ["zigzag"]  # the second one was stopped by the gate
     assert all(guarded for *_, guarded in robot.moves)
     assert events[-1]["kind"] == "phase" and events[-1]["text"] == "Stopped"
     assert robot.stops >= 2  # the gate and the run's own final stop
+    assert robot.drives[-1] == (0.0, 0.0)
     json.dumps(events)  # all plain data, ready for the phone
+
+
+def steer_events(answer, n_thinks=3, **kw):
+    """Run with one plan and return the steering reports."""
+    robot = FakeRobot(cat_from=0)
+    events, count = [], [0]
+
+    def think(frame, cats, depth, last):
+        count[0] += 1
+        if count[0] == n_thinks:
+            gate.close()
+        return answer, ""
+
+    pilot, gate = make(robot, think, events=events, search=False, **kw)
+    pilot.run()
+    return [e for e in events if e["kind"] == "steer"], robot
+
+
+def test_curves_toward_the_cat():
+    steers, robot = steer_events(plan({"go": "cat", "speed": "fast", "seconds": 3}))
+    s = steers[-1]
+    assert s["heading"] > 0 and s["left"] > s["right"] > 0  # Pici is off to the right
+    assert s["left"] <= 1.0 and "Toward Pici: curving" in s["text"]
+    assert robot.moves == []  # no stop-and-go timed moves, just steering
+
+
+def test_turns_in_place_for_a_goal_off_to_the_side():
+    steers, _ = steer_events(plan({"go": "heading", "heading_deg": -120, "seconds": 3}))
+    s = steers[-1]
+    assert s["left"] == -autopilot.PIVOT_POWER and s["right"] == autopilot.PIVOT_POWER
+    assert "turning in place left" in s["text"]
+    steers, _ = steer_events(plan({"go": "away", "seconds": 3}))
+    assert "Away from Pici: turning in place" in steers[-1]["text"]
+
+
+def test_heads_for_open_floor_and_slows_near_things():
+    far, _ = steer_events(plan({"go": "open", "speed": "fast", "seconds": 3}),
+                          distance_cm=lambda: 200)
+    near, _ = steer_events(plan({"go": "open", "speed": "fast", "seconds": 3}),
+                           distance_cm=lambda: 25)
+    assert far[-1]["heading"] > 0  # the fake depth map is open on the right
+    assert near[-1]["left"] < far[-1]["left"]
+    stop, _ = steer_events(plan({"go": "open", "seconds": 3}), distance_cm=lambda: 12)
+    assert stop[-1]["left"] == stop[-1]["right"] == 0
+
+
+def test_pause_stands_still_but_keeps_looking():
+    steers, robot = steer_events(plan({"go": "pause", "seconds": 3}), n_thinks=4)
+    assert steers[-1]["left"] == steers[-1]["right"] == 0
+    assert robot.moves == [] and robot.looks >= 4
+
+
+def test_keeps_driving_while_the_model_thinks():
+    robot = FakeRobot(cat_from=0)
+    events = []
+    answered = threading.Event()
+
+    def think(frame, cats, depth, last):
+        if last is None:
+            return plan({"go": "cat", "seconds": 3}), ""
+        answered.wait(5)  # a slow answer...
+        return plan({"go": "cat", "seconds": 3}), ""
+
+    pilot, gate = make(robot, think, events=events, search=False, think_in_background=True)
+    t = threading.Thread(target=pilot.run)
+    t.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and len([e for e in events if e["kind"] == "steer"
+                                               and e["left"] > 0]) < 5:
+        time.sleep(0.01)
+    looks = robot.looks
+    time.sleep(0.05)
+    assert robot.looks > looks  # ...and the robot keeps looking and steering meanwhile
+    answered.set()
+    gate.close()
+    t.join(5)
+    assert not t.is_alive()
+    assert len([e for e in events if e.get("by") == "ai"]) >= 1
 
 
 def test_depth_report_points_at_open_floor():

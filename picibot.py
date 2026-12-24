@@ -8,12 +8,13 @@ from picamera2 import Picamera2
 from openai import OpenAI
 import motors
 from motors import stop
-from sensor import is_obstacle_close
+from sensor import get_distance_cm, is_obstacle_close
 
 # ── Config ──────────────────────────────────────────────
 MODEL = "gpt-4.1-mini"
 AI_TIMEOUT_S = 10           # give up on a vision model answer after this long (then pause)
-DECISION_INTERVAL = 3       # minimum seconds between AI decisions
+DECISION_INTERVAL = 1       # minimum seconds between asking the AI for a new plan. It's asked
+                            # in the background while the robot drives (autopilot.py)
 OBSTACLE_THRESHOLD_CM = 15  # emergency stop distance
 
 # What the vision model gets to see:
@@ -41,21 +42,39 @@ ROOMS_DIR = "rooms"         # taught rooms and the sightings log (tools/teach_ro
 
 ACTION_RULES = """Your ONLY job: keep the cat entertained by moving unpredictably.
 
+You choose WHERE to go, not how to steer. The robot steers there itself, in smooth curves,
+looking again many times a second and swerving around obstacles it sees. Plan a few seconds
+ahead as up to 3 legs, done one after another. You'll be asked again about once a second while
+it drives: a new answer replaces the old plan, so if your plan is still good, send it again.
+
+Each leg's "go" is one of:
+- "cat": curve toward the cat (the robot keeps finding her itself as it goes)
+- "away": turn away from the cat and dart off
+- "open": head for the most open floor
+- "heading": go in a direction you pick from the image, "heading_deg" degrees right (+) or
+  left (-) of straight ahead: for the first leg, straight ahead in this image; for later legs,
+  where the robot points when that leg starts. Use it for a gap between obstacles, or to turn
+  a corner. -180 to 180; beyond about 40 it turns in place first
+- "zigzag": a quick erratic wiggle forward; "spin": spin in place; "pause": stand still
+
 Rules:
 - If the cat is CLOSE: FLEE erratically — zigzag or spin then dart away.
 - If the cat is at MEDIUM distance: do something enticing — pause briefly, wiggle, then bolt.
 - If the cat is FAR away: move toward it slowly to get its attention.
-- If there is NO cat: wander randomly to attract attention.
-- Vary your behavior! Don't repeat the same move twice in a row.
-- Be unpredictable — cats lose interest in predictable movement.
+- If there is NO cat: wander to attract attention.
+- Vary your behavior over time, and be unpredictable — cats lose interest in predictable
+  movement.
 
 Respond with ONLY a JSON object, no other text:
 {
-  "action": "forward" | "backward" | "turn_left" | "turn_right" | "spin" | "zigzag" | "pause",
-  "speed": "slow" | "fast",
-  "duration": 0.5 to 3.0,
-  "reasoning": "what you see and why this move, one short sentence",
-  "plan": "what you'll try over the next few moves, one short sentence"
+  "legs": [
+    {"go": "cat" | "away" | "open" | "heading" | "zigzag" | "spin" | "pause",
+     "heading_deg": -180 to 180 (only for "heading"),
+     "speed": "slow" | "fast",
+     "seconds": 0.5 to 3.0}
+  ],
+  "reasoning": "what you see and why this plan, one short sentence",
+  "plan": "what you'll try after these legs, one short sentence"
 }"""
 
 PHOTO_PROMPT = """You are the brain of a small wheeled robot cat toy on the floor.
@@ -79,7 +98,7 @@ Prefer turning toward open floor over driving at nearby obstacles.
 
 """ + ACTION_RULES
 
-PAUSE = {"action": "pause", "speed": "slow", "duration": 1.0}
+PAUSE = {"legs": [{"go": "pause", "seconds": 1.0}]}
 
 camera = None
 client = None
@@ -149,7 +168,7 @@ def make_autopilot(gate, report=None, capture=None, depth=None):
                      depth, normalize, think, motors, obstacle_ahead, CAMERA_HFOV_DEG, gate,
                      report=report, search=SEARCH, rooms=rooms, habits=habits,
                      decision_interval=DECISION_INTERVAL, lost_after_s=LOST_AFTER_S,
-                     play_depth=VISION_INPUT == "depth")
+                     play_depth=VISION_INPUT == "depth", distance_cm=get_distance_cm)
 
 
 def obstacle_ahead():
@@ -219,7 +238,7 @@ def ask_ai(prompt, image_b64, text):
                     ]
                 }
             ],
-            max_tokens=200,
+            max_tokens=300,
             temperature=1.0,  # high temperature = more unpredictable behavior
             timeout=AI_TIMEOUT_S,
         )
@@ -238,13 +257,14 @@ def ask_ai(prompt, image_b64, text):
 
 
 def last_move_text(last):
-    """Remind the model what it did last time and what it meant to do next: each question
-    is asked fresh, so without this it can't follow its own plan or avoid repeating itself."""
+    """Remind the model of its current plan and how far along it is: each question is asked
+    fresh, so without this it can't keep to its own plan or avoid repeating itself."""
     if not last:
         return ""
-    move = f"{last.get('action', '?')} ({last.get('speed', '?')}, {last.get('duration', '?')} s)"
-    plan = f" Your plan then: {str(last['plan'])[:200]}" if last.get("plan") else ""
-    return f"Your last move: {move}.{plan}\n"
+    from autopilot import describe_plan
+    doing = f" Doing now: {str(last['doing'])[:200]}." if last.get("doing") else ""
+    plan = f" Your plan after that: {str(last['plan'])[:200]}" if last.get("plan") else ""
+    return f"Your current plan: {describe_plan(last)}.{doing}{plan}\n"
 
 
 def think(frame, cats, depth, last=None):
